@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.9.0")]
-[assembly: AssemblyFileVersion("1.0.9.0")]
+[assembly: AssemblyVersion("1.0.10.0")]
+[assembly: AssemblyFileVersion("1.0.10.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -1819,6 +1819,7 @@ static class Fonts
     public static readonly Font Name = new Font("Segoe UI Semibold", 14f, FontStyle.Regular, GraphicsUnit.Pixel);
     public static readonly Font Code = new Font("Consolas", 28f, FontStyle.Bold, GraphicsUnit.Pixel);
     public static readonly Font Secs = new Font("Segoe UI Semibold", 15f, FontStyle.Regular, GraphicsUnit.Pixel);
+    public static readonly Font Timer = new Font("Segoe UI", 20f, FontStyle.Bold, GraphicsUnit.Pixel);
     public static readonly Font Body = new Font("Segoe UI", 14f, FontStyle.Regular, GraphicsUnit.Pixel);
     public static readonly Font Small = new Font("Segoe UI Semibold", 13f, FontStyle.Regular, GraphicsUnit.Pixel);
 }
@@ -2700,9 +2701,9 @@ class PopupForm : Form
         Controls.Add(footer);
 
         lblSecs.AutoSize = false;
-        lblSecs.Font = Fonts.Secs;
-        lblSecs.TextAlign = ContentAlignment.MiddleLeft;
-        lblSecs.SetBounds(10, 6, CodeList.RowW - 20, 20);
+        lblSecs.Font = Fonts.Timer;
+        lblSecs.TextAlign = ContentAlignment.MiddleCenter;
+        lblSecs.SetBounds(0, 4, CodeList.RowW, 24);
         footer.Controls.Add(lblSecs);
 
         status.AutoSize = false;
@@ -2915,7 +2916,7 @@ class PopupForm : Form
     {
         bool hasAccounts = accounts.Count > 0;
         int totalW = CodeList.RowW;
-        int topOff = hasAccounts ? 22 : 0;
+        int topOff = hasAccounts ? 28 : 0;
         int footerH = FooterH + topOff;
         int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
         int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - 24);
@@ -2923,7 +2924,7 @@ class PopupForm : Form
         list.SetBounds(1, 1, totalW, listH);
         footer.SetBounds(1, 1 + listH, totalW, footerH);
         lblSecs.Visible = hasAccounts;
-        if (hasAccounts) lblSecs.SetBounds(10, 6, totalW - 20, 20);
+        if (hasAccounts) lblSecs.SetBounds(0, 4, totalW, 24);
         int rightEdge = btnUpdate.Visible ? (totalW - 128) : (totalW - 64);
         status.SetBounds(10, 10 + topOff, Math.Max(40, rightEdge - 10), 20);
         btnUpdate.SetBounds(totalW - 122, 8 + topOff, 56, 22);
@@ -3136,8 +3137,16 @@ class PopupForm : Form
         }
         if (inList)
         {
-            if (keyData == Keys.Down) { list.SelectRow(list.Selected + 1); return true; }
-            if (keyData == Keys.Up) { list.SelectRow(list.Selected - 1); return true; }
+            if (keyData == Keys.Down)
+            {
+                if (accounts.Count > 0) list.SelectRow((list.Selected + 1) % accounts.Count);
+                return true;
+            }
+            if (keyData == Keys.Up)
+            {
+                if (accounts.Count > 0) list.SelectRow(list.Selected <= 0 ? accounts.Count - 1 : list.Selected - 1);
+                return true;
+            }
             if (keyData == Keys.Home) { list.SelectRow(0); return true; }
             if (keyData == Keys.End) { list.SelectRow(accounts.Count - 1); return true; }
             if (keyData == Keys.Enter)
