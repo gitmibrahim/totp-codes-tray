@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.6.0")]
-[assembly: AssemblyFileVersion("1.0.6.0")]
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -2082,10 +2082,10 @@ class CodeList : Panel
             Color bg = (i == Selected) ? Pal.Sel : ((i % 2 == 0) ? Pal.Bg : Pal.RowAlt);
             using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, 0, y, RowW, RowH);
 
-            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(14, y + 6, RowW - 28, 22), Pal.Name,
+            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(6, y + 6, RowW - 20, 22), Pal.Name,
                 LeftFlags | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, a.Hmac == null ? "invalid key" : Group(a.Code), Fonts.Code,
-                new Rectangle(12, y + 25, 190, 32), Pal.Text, LeftFlags);
+                new Rectangle(4, y + 25, 190, 32), Pal.Text, LeftFlags);
 
             if (utc < a.CopiedUntil)
             {
@@ -2464,11 +2464,11 @@ class HotKeyManager : IDisposable
 }
 
 // Single left-side vertical countdown rail (outside scroll scope):
-// continuously transitions hue from blue (215°) -> red (0°), shrinking upward toward the top
-// with firework sparkles at the active tip.
+// blends seamlessly with the popup (no side border), blue bar turning red in the last 5 seconds,
+// shrinking upward toward the top with firework sparkles at the active tip.
 class CountdownRail : Panel
 {
-    public const int RailW = 36;
+    public const int RailW = 26;
     public Palette Pal = Palette.Light;
 
     struct Spark
@@ -2486,26 +2486,6 @@ class CountdownRail : Panel
     public CountdownRail()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-    }
-
-    public static Color HsvToColor(double h, double s, double v)
-    {
-        while (h < 0) h += 360.0;
-        while (h >= 360.0) h -= 360.0;
-        double c = v * s;
-        double x = c * (1.0 - Math.Abs(((h / 60.0) % 2.0) - 1.0));
-        double m = v - c;
-        double r = 0, g = 0, b = 0;
-        if (h < 60) { r = c; g = x; }
-        else if (h < 120) { r = x; g = c; }
-        else if (h < 180) { g = c; b = x; }
-        else if (h < 240) { g = x; b = c; }
-        else if (h < 300) { r = x; b = c; }
-        else { r = c; b = x; }
-        return Color.FromArgb(
-            (int)Math.Round((r + m) * 255),
-            (int)Math.Round((g + m) * 255),
-            (int)Math.Round((b + m) * 255));
     }
 
     void EmitBurst(float cx, float cy, int count, Color accent, float speedScale)
@@ -2545,11 +2525,10 @@ class CountdownRail : Panel
 
         double left = 30.0 - (CodeList.NowSeconds() % 30.0);
         int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
-        double hue = 215.0 * (left / 30.0);
-        Color accent = HsvToColor(hue, 0.90, 0.98);
+        Color accent = left <= 5.0 ? Pal.Red : Pal.Blue;
 
-        int trackTop = 30;
-        int trackBottom = Math.Max(trackTop + 10, Height - 14);
+        int trackTop = 26;
+        int trackBottom = Math.Max(trackTop + 10, Height - 6);
         int trackH = trackBottom - trackTop;
         float cx = Width / 2f;
         float tipY = trackTop + (float)(trackH * left / 30.0);
@@ -2592,29 +2571,23 @@ class CountdownRail : Panel
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(Pal.RowAlt);
+        g.Clear(Pal.Bg);
 
         double left = 30.0 - (CodeList.NowSeconds() % 30.0);
         int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
-        // Continuous smooth transition: Blue (215°) at 30s -> Cyan -> Green -> Yellow -> Orange -> Red (0°) at 0s
-        double hue = 215.0 * (left / 30.0);
+        bool urgent = left <= 5.0;
         bool isDark = Pal.Bg.GetBrightness() < 0.5f;
-        Color barColor = HsvToColor(hue, 0.88, isDark ? 0.98 : 0.86);
-        Color textColor = HsvToColor(hue, 0.92, isDark ? 0.98 : 0.72);
+        Color barColor = urgent ? Pal.Red : Pal.Blue;
 
-        // Right divider separating rail from scrollable list
-        using (Pen div = new Pen(Pal.Border))
-            g.DrawLine(div, Width - 1, 0, Width - 1, Height);
-
-        // Pinned seconds counter at top
+        // Pinned seconds counter at top (seamless, no right border)
         TextRenderer.DrawText(g, secs + "s", Fonts.Small,
-            new Rectangle(0, 5, Width - 1, 20), textColor,
+            new Rectangle(0, 4, Width, 19), barColor,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
 
-        int trackTop = 30;
-        int trackBottom = Math.Max(trackTop + 10, Height - 14);
+        int trackTop = 26;
+        int trackBottom = Math.Max(trackTop + 10, Height - 6);
         int trackH = trackBottom - trackTop;
-        float barW = 5f;
+        float barW = 4f;
         float barX = (Width - barW) / 2f;
         float barH = (float)(trackH * left / 30.0);
         float tipY = trackTop + barH;
