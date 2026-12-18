@@ -772,18 +772,41 @@ static class QrDecoder
         res = TryDecodeBinary(bits, w, h);
         if (res != null) return res;
 
-        // 3. Inverted Otsu (for light-on-dark QR codes)
+        // 3. Tighter glare-resistant adaptive passes (cuts across bright phone-screen reflections)
+        int smallBlock = Math.Max(11, Math.Min(w, h) / 24);
+        if ((smallBlock & 1) == 0) smallBlock++;
+        bits = ThresholdAdaptive(gray, w, h, smallBlock, 3, false);
+        res = TryDecodeBinary(bits, w, h);
+        if (res != null) return res;
+
+        bits = ThresholdAdaptive(gray, w, h, block, 14, false);
+        res = TryDecodeBinary(bits, w, h);
+        if (res != null) return res;
+
+        bits = ThresholdAdaptive(gray, w, h, smallBlock, 10, false);
+        res = TryDecodeBinary(bits, w, h);
+        if (res != null) return res;
+
+        // 4. Inverted Otsu (for light-on-dark QR codes)
         bits = ThresholdGlobal(gray, otsu, true);
         res = TryDecodeBinary(bits, w, h);
         if (res != null) return res;
 
-        // 4. Inverted adaptive
+        // 5. Inverted adaptive
         bits = ThresholdAdaptive(gray, w, h, block, 8, true);
         res = TryDecodeBinary(bits, w, h);
         if (res != null) return res;
 
-        // 5. Lower contrast adaptive
-        bits = ThresholdAdaptive(gray, w, h, Math.Max(11, block / 2 | 1), 4, false);
+        // 6. Very low contrast adaptive (faint modules washed out by glare)
+        bits = ThresholdAdaptive(gray, w, h, Math.Max(9, smallBlock), 1, false);
+        res = TryDecodeBinary(bits, w, h);
+        if (res != null) return res;
+
+        // 7. Highlight-compressed gamma + adaptive (darkens washed-out phone reflections)
+        byte[] comp = new byte[gray.Length];
+        for (int i = 0; i < gray.Length; i++)
+            comp[i] = (byte)Math.Min(255, Math.Pow(gray[i] / 255.0, 2.2) * 255.0);
+        bits = ThresholdAdaptive(comp, w, h, smallBlock, 3, false);
         return TryDecodeBinary(bits, w, h);
     }
 
@@ -1314,6 +1337,30 @@ static class QrDecoder
                 int iy = (int)Math.Floor((mat[1] * sx + mat[4] * sy + mat[7]) / denom);
                 if (ix < 0 || iy < 0 || ix >= w || iy >= h) return null;
                 grid[y, x] = img[iy * w + ix];
+            }
+        }
+        string res = DecodeMatrix(grid, dim);
+        if (res != null) return res;
+
+        // Fallback: 5-point majority vote per module (helps with glare/noise on webcam frames)
+        float[] ox = new float[] { 0f, -0.22f, 0.22f, 0f, 0f };
+        float[] oy = new float[] { 0f, 0f, 0f, -0.22f, 0.22f };
+        for (int y = 0; y < dim; y++)
+        {
+            for (int x = 0; x < dim; x++)
+            {
+                int dark = 0;
+                for (int k = 0; k < 5; k++)
+                {
+                    float sx = x + 0.5f + ox[k];
+                    float sy = y + 0.5f + oy[k];
+                    float denom = mat[2] * sx + mat[5] * sy + mat[8];
+                    if (Math.Abs(denom) < 1e-8f) return null;
+                    int ix = (int)Math.Floor((mat[0] * sx + mat[3] * sy + mat[6]) / denom);
+                    int iy = (int)Math.Floor((mat[1] * sx + mat[4] * sy + mat[7]) / denom);
+                    if (ix >= 0 && iy >= 0 && ix < w && iy < h && img[iy * w + ix]) dark++;
+                }
+                grid[y, x] = dark >= 3;
             }
         }
         return DecodeMatrix(grid, dim);
@@ -3276,9 +3323,32 @@ class CameraViewPanel : Panel
     }
 }
 
+class AntiGlareBackdrop : Form
+{
+    public AntiGlareBackdrop()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = SystemInformation.VirtualScreen;
+        BackColor = Color.Black;
+        ShowInTaskbar = false;
+        TopMost = true;
+        Opacity = 0.98;
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+}
+
 class CameraQrForm : Form
 {
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    const uint SWP_NOMOVE = 0x0002;
+    const uint SWP_NOSIZE = 0x0001;
+    const uint SWP_NOACTIVATE = 0x0010;
+
     readonly ComboBox cbCamera = new ComboBox();
+    readonly CheckBox chkDim = new CheckBox();
     readonly CheckBox chkMirror = new CheckBox();
     readonly CameraViewPanel preview = new CameraViewPanel();
     readonly Label lblStatus = new Label();
@@ -3287,6 +3357,7 @@ class CameraQrForm : Form
     readonly System.Windows.Forms.Timer frameTimer = new System.Windows.Forms.Timer();
     readonly Palette pal;
 
+    AntiGlareBackdrop backdrop;
     CameraCapture capture = new CameraCapture();
     List<CameraDevice> devices = new List<CameraDevice>();
     Bitmap currentFrame;
@@ -3301,7 +3372,27 @@ class CameraQrForm : Form
 
     public CameraQrForm()
     {
-        pal = Settings.Dark ? Palette.Dark : Palette.Light;
+        // Always use low-glare dark UI while scanning to prevent laptop screen reflecting onto phone glass
+        pal = new Palette
+        {
+            Border = Color.FromArgb(34, 36, 44),
+            Bg = Color.FromArgb(10, 11, 14),
+            RowAlt = Color.FromArgb(18, 20, 26),
+            Input = Color.FromArgb(18, 20, 26),
+            Name = Color.FromArgb(175, 180, 195),
+            Muted = Color.FromArgb(115, 122, 138),
+            Text = Color.FromArgb(205, 210, 222),
+            Blue = Color.FromArgb(65, 120, 210),
+            Red = Color.FromArgb(230, 95, 95),
+            Green = Color.FromArgb(70, 190, 115),
+            Sel = Color.FromArgb(32, 42, 62)
+        };
+
+        Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        int prevW = Math.Min(864, Math.Max(480, wa.Width - 120));
+        int prevH = Math.Min((int)Math.Round(prevW * 9.0 / 16.0), Math.Max(320, wa.Height - 180));
+        int cw = prevW + 32;
+        int ch = prevH + 102;
 
         Text = "Scan QR Code with Camera";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -3310,42 +3401,53 @@ class CameraQrForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         TopMost = true;
-        ClientSize = new Size(500, 444);
+        ClientSize = new Size(cw, ch);
         BackColor = pal.Bg;
 
         cbCamera.DropDownStyle = ComboBoxStyle.DropDownList;
         cbCamera.Font = Fonts.Small;
         cbCamera.BackColor = pal.Input;
         cbCamera.ForeColor = pal.Text;
-        cbCamera.SetBounds(16, 12, 370, 24);
+        cbCamera.FlatStyle = FlatStyle.Flat;
+        cbCamera.SetBounds(16, 12, cw - 198, 24);
         cbCamera.SelectedIndexChanged += delegate { if (Visible && !closing && !loadingDevices) StartSelectedCamera(); };
         Controls.Add(cbCamera);
+
+        chkDim.Text = "Anti-glare";
+        chkDim.Font = Fonts.Small;
+        chkDim.ForeColor = pal.Name;
+        chkDim.BackColor = pal.Bg;
+        chkDim.Checked = true;
+        chkDim.SetBounds(cw - 172, 13, 86, 22);
+        chkDim.CheckedChanged += delegate { UpdateBackdrop(); };
+        Controls.Add(chkDim);
 
         chkMirror.Text = "Mirror";
         chkMirror.Font = Fonts.Small;
         chkMirror.ForeColor = pal.Name;
         chkMirror.BackColor = pal.Bg;
         chkMirror.Checked = true;
-        chkMirror.SetBounds(398, 13, 86, 22);
+        chkMirror.SetBounds(cw - 80, 13, 66, 22);
         Controls.Add(chkMirror);
 
-        preview.BackColor = Color.FromArgb(18, 20, 26);
-        preview.SetBounds(16, 44, 468, 340);
+        preview.BackColor = Color.FromArgb(8, 9, 12);
+        preview.SetBounds(16, 44, prevW, prevH);
         preview.Paint += PaintPreview;
         Controls.Add(preview);
 
+        int bottomY = 44 + prevH + 12;
         lblStatus.AutoSize = false;
         lblStatus.Font = Fonts.Small;
         lblStatus.ForeColor = pal.Muted;
-        lblStatus.SetBounds(16, 398, 294, 30);
+        lblStatus.SetBounds(16, bottomY, cw - 196, 32);
         lblStatus.TextAlign = ContentAlignment.MiddleLeft;
         Controls.Add(lblStatus);
 
-        StyleBtn(btnRetry, "Retry", 318, 398, 76, 30);
+        StyleBtn(btnRetry, "Retry", cw - 172, bottomY + 1, 72, 30);
         btnRetry.Click += delegate { LoadCamerasAndStart(); };
         Controls.Add(btnRetry);
 
-        StyleBtn(btnCancel, "Cancel", 404, 398, 80, 30);
+        StyleBtn(btnCancel, "Cancel", cw - 92, bottomY + 1, 76, 30);
         btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
@@ -3354,8 +3456,59 @@ class CameraQrForm : Form
         frameTimer.Interval = 40;
         frameTimer.Tick += OnFrameTick;
 
-        Shown += delegate { LoadCamerasAndStart(); };
+        Shown += delegate
+        {
+            UpdateBackdrop();
+            LoadCamerasAndStart();
+        };
         FormClosing += delegate { Shutdown(); };
+    }
+
+    void UpdateBackdrop()
+    {
+        if (closing || IsDisposed)
+        {
+            CloseBackdrop();
+            return;
+        }
+        if (chkDim.Checked)
+        {
+            if (backdrop == null || backdrop.IsDisposed)
+            {
+                backdrop = new AntiGlareBackdrop();
+                backdrop.Click += delegate { if (!closing && !IsDisposed) { DialogResult = DialogResult.Cancel; Close(); } };
+                backdrop.KeyDown += delegate(object s, KeyEventArgs e)
+                {
+                    if (e.KeyCode == Keys.Escape && !closing && !IsDisposed) { DialogResult = DialogResult.Cancel; Close(); }
+                };
+            }
+            backdrop.Bounds = SystemInformation.VirtualScreen;
+            if (!backdrop.Visible) backdrop.Show();
+            // Place black backdrop directly underneath this camera dialog in Z-order
+            SetWindowPos(backdrop.Handle, Handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            Activate();
+        }
+        else
+        {
+            CloseBackdrop();
+        }
+    }
+
+    void CloseBackdrop()
+    {
+        if (backdrop != null)
+        {
+            try
+            {
+                if (!backdrop.IsDisposed)
+                {
+                    backdrop.Hide();
+                    backdrop.Dispose();
+                }
+            }
+            catch (Exception) { }
+            backdrop = null;
+        }
     }
 
     void StyleBtn(Button b, string text, int x, int y, int w, int h)
@@ -3418,7 +3571,7 @@ class CameraQrForm : Form
         try
         {
             capture.Start(devices[idx]);
-            lblStatus.Text = "Hold a QR code in front of the camera.";
+            lblStatus.Text = "Hold QR in frame (tilt slightly to avoid glare).";
             lblStatus.ForeColor = pal.Muted;
             lastScanTick = Environment.TickCount;
             frameTimer.Start();
@@ -3430,6 +3583,27 @@ class CameraQrForm : Form
             lblStatus.ForeColor = pal.Red;
             preview.Invalidate();
         }
+    }
+
+    static string DecodeFrameSmart(Bitmap frame)
+    {
+        // Try center viewfinder crop first so bright background pixels don't skew thresholding
+        int side = (int)(Math.Min(frame.Width, frame.Height) * 0.86);
+        if (side >= 80)
+        {
+            int cx = (frame.Width - side) / 2;
+            int cy = (frame.Height - side) / 2;
+            Rectangle roi = Rectangle.Intersect(new Rectangle(cx, cy, side, side), new Rectangle(0, 0, frame.Width, frame.Height));
+            if (roi.Width >= 80 && roi.Height >= 80)
+            {
+                using (Bitmap crop = frame.Clone(roi, frame.PixelFormat))
+                {
+                    string r = QrDecoder.Decode(crop);
+                    if (r != null) return r;
+                }
+            }
+        }
+        return QrDecoder.Decode(frame);
     }
 
     void OnFrameTick(object sender, EventArgs e)
@@ -3444,7 +3618,7 @@ class CameraQrForm : Form
         preview.Invalidate();
 
         int now = Environment.TickCount;
-        if (!decoding && (now - lastScanTick) >= 180)
+        if (!decoding && (now - lastScanTick) >= 160)
         {
             lastScanTick = now;
             decoding = true;
@@ -3452,7 +3626,7 @@ class CameraQrForm : Form
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 string decoded = null;
-                try { decoded = QrDecoder.Decode(scanCopy); }
+                try { decoded = DecodeFrameSmart(scanCopy); }
                 catch (Exception) { }
                 finally { scanCopy.Dispose(); }
 
@@ -3488,7 +3662,7 @@ class CameraQrForm : Form
     void PaintPreview(object sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.Clear(Color.FromArgb(18, 20, 26));
+        g.Clear(Color.FromArgb(8, 9, 12));
         int pw = preview.Width, ph = preview.Height;
 
         if (currentFrame != null)
@@ -3514,26 +3688,22 @@ class CameraQrForm : Form
                 g.DrawImage(currentFrame, dx, dy, dw, dh);
             }
 
-            // Viewfinder reticle
-            int box = Math.Min(dw, dh) * 62 / 100;
+            // Subtle thin viewfinder reticle sized generously so a mobile screen fits inside
+            int box = Math.Min(dw, dh) * 78 / 100;
             int rx = (pw - box) / 2;
             int ry = (ph - box) / 2;
-            int arm = Math.Max(18, box / 6);
-            Color rc = found ? pal.Green : Color.FromArgb(90, 150, 255);
-            using (Pen p = new Pen(rc, 3f))
+            int arm = Math.Max(22, box / 6);
+            Color rc = found ? pal.Green : Color.FromArgb(140, 75, 130, 220);
+            using (Pen p = new Pen(rc, 2f))
             {
                 p.StartCap = LineCap.Square;
                 p.EndCap = LineCap.Square;
-                // Top-left
                 g.DrawLine(p, rx, ry, rx + arm, ry);
                 g.DrawLine(p, rx, ry, rx, ry + arm);
-                // Top-right
                 g.DrawLine(p, rx + box, ry, rx + box - arm, ry);
                 g.DrawLine(p, rx + box, ry, rx + box, ry + arm);
-                // Bottom-left
                 g.DrawLine(p, rx, ry + box, rx + arm, ry + box);
                 g.DrawLine(p, rx, ry + box, rx, ry + box - arm);
-                // Bottom-right
                 g.DrawLine(p, rx + box, ry + box, rx + box - arm, ry + box);
                 g.DrawLine(p, rx + box, ry + box, rx + box, ry + box - arm);
             }
@@ -3541,13 +3711,13 @@ class CameraQrForm : Form
         else if (!string.IsNullOrEmpty(errorMessage))
         {
             TextRenderer.DrawText(g, errorMessage, Fonts.Body, new Rectangle(24, 24, pw - 48, ph - 48),
-                Color.FromArgb(220, 224, 232),
+                Color.FromArgb(190, 195, 206),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         }
         else
         {
             TextRenderer.DrawText(g, "Starting camera...", Fonts.Body, new Rectangle(0, 0, pw, ph),
-                Color.FromArgb(180, 186, 200),
+                Color.FromArgb(140, 146, 160),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
@@ -3565,6 +3735,7 @@ class CameraQrForm : Form
     void Shutdown()
     {
         closing = true;
+        CloseBackdrop();
         ShutdownCamera();
         CameraCapture.ReleaseDevices(devices);
     }
