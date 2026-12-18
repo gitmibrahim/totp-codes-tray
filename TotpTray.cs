@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -2120,10 +2120,15 @@ static class Win32
     public const int WM_HOTKEY = 0x0312;
     public const int WM_APP_HOTKEY = 0x8001;
     public const int WH_KEYBOARD_LL = 13;
+    public const int WH_MOUSE_LL = 14;
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_KEYUP = 0x0101;
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
+    public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_RBUTTONDOWN = 0x0204;
+    public const int WM_MBUTTONDOWN = 0x0207;
+    public const int WM_XBUTTONDOWN = 0x020B;
     public const uint LLKHF_INJECTED = 0x10;
     public const uint KEYEVENTF_KEYUP = 0x0002;
     public const uint MOD_ALT = 0x0001;
@@ -2140,6 +2145,24 @@ static class Win32
     public const int VK_MASK = 0xE8;
 
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+    public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT
+    {
+        public int x;
+        public int y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct KBDLLHOOKSTRUCT
@@ -2180,6 +2203,9 @@ static class Win32
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool UnhookWindowsHookEx(IntPtr hhk);
@@ -2462,6 +2488,8 @@ class PopupForm : Form
     readonly Button btnUpdate = new Button();
     readonly ToolTip tip = new ToolTip();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly Win32.LowLevelMouseProc mouseProc;
+    IntPtr mouseHook = IntPtr.Zero;
     Palette pal = Palette.Light;
     IntPtr prevForeground = IntPtr.Zero;
 
@@ -2474,6 +2502,7 @@ class PopupForm : Form
     public PopupForm(List<Account> accounts)
     {
         this.accounts = accounts;
+        this.mouseProc = MouseHookCallback;
 
         Text = "TOTP Codes Tray";
         FormBorderStyle = FormBorderStyle.None;
@@ -2506,7 +2535,7 @@ class PopupForm : Form
         btnImport.TabStop = false;
         btnImport.SetBounds(CodeList.RowW - 60, 8, 24, 22);
         btnImport.Paint += PaintImportIcon;
-        btnImport.Click += delegate { if (ImportRequested != null) ImportRequested(); };
+        btnImport.Click += delegate { HidePopup(false); if (ImportRequested != null) ImportRequested(); };
         footer.Controls.Add(btnImport);
         tip.SetToolTip(btnImport, "Import accounts (URL or QR code)...");
 
@@ -2517,7 +2546,7 @@ class PopupForm : Form
         btnExport.TabStop = false;
         btnExport.SetBounds(CodeList.RowW - 34, 8, 24, 22);
         btnExport.Paint += PaintExportIcon;
-        btnExport.Click += delegate { if (ExportRequested != null) ExportRequested(); };
+        btnExport.Click += delegate { HidePopup(false); if (ExportRequested != null) ExportRequested(); };
         footer.Controls.Add(btnExport);
         tip.SetToolTip(btnExport, "Export accounts...");
 
@@ -2530,7 +2559,7 @@ class PopupForm : Form
         btnUpdate.TabStop = false;
         btnUpdate.Visible = false;
         btnUpdate.SetBounds(CodeList.RowW - 122, 8, 56, 22);
-        btnUpdate.Click += delegate { if (UpdateRequested != null) UpdateRequested(); };
+        btnUpdate.Click += delegate { HidePopup(false); if (UpdateRequested != null) UpdateRequested(); };
         footer.Controls.Add(btnUpdate);
         tip.SetToolTip(btnUpdate, "Install available update...");
 
@@ -2758,6 +2787,47 @@ class PopupForm : Form
         }
     }
 
+    void StartMouseHook()
+    {
+        if (mouseHook != IntPtr.Zero) return;
+        IntPtr hMod = Win32.GetModuleHandle(null);
+        mouseHook = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, mouseProc, hMod, 0);
+    }
+
+    void StopMouseHook()
+    {
+        if (mouseHook != IntPtr.Zero)
+        {
+            Win32.UnhookWindowsHookEx(mouseHook);
+            mouseHook = IntPtr.Zero;
+        }
+    }
+
+    IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && Visible)
+        {
+            int msg = wParam.ToInt32();
+            if (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN ||
+                msg == Win32.WM_MBUTTONDOWN || msg == Win32.WM_XBUTTONDOWN)
+            {
+                Win32.MSLLHOOKSTRUCT ms = (Win32.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Win32.MSLLHOOKSTRUCT));
+                if (!Bounds.Contains(ms.pt.x, ms.pt.y))
+                {
+                    try
+                    {
+                        BeginInvoke(new MethodInvoker(delegate
+                        {
+                            if (Visible) HidePopup(false);
+                        }));
+                    }
+                    catch (InvalidOperationException) { }
+                }
+            }
+        }
+        return Win32.CallNextHookEx(mouseHook, nCode, wParam, lParam);
+    }
+
     public void ShowPopup()
     {
         if (!Visible)
@@ -2788,6 +2858,7 @@ class PopupForm : Form
             Activate();
             list.Focus();
         }
+        StartMouseHook();
     }
 
     public void RefreshAfterImport(int added)
@@ -2805,6 +2876,7 @@ class PopupForm : Form
 
     public void HidePopup(bool restoreFocus)
     {
+        StopMouseHook();
         timer.Stop();
         Hide();
         LastHideTick = Environment.TickCount;
@@ -2812,6 +2884,12 @@ class PopupForm : Form
         prevForeground = IntPtr.Zero;
         if (restoreFocus && target != IntPtr.Zero && target != Handle && Win32.IsWindow(target))
             Win32.SetForegroundWindow(target);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) StopMouseHook();
+        base.Dispose(disposing);
     }
 
     Control FocusedControl()
