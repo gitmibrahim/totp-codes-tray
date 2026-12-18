@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.8.0")]
-[assembly: AssemblyFileVersion("1.0.8.0")]
+[assembly: AssemblyVersion("1.0.9.0")]
+[assembly: AssemblyFileVersion("1.0.9.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -1825,31 +1825,82 @@ static class Fonts
 
 static class Art
 {
-    // "2FA" in a square, blocky pixel font (3 x 5 cells per letter)
-    static readonly string[][] Glyphs = new string[][]
+    // "2FA" in crisp square blocky pixel fonts:
+    // 3x5 for >= 22px (2px+ bold strokes), 4x5 for 16-21px (wider horizontal bars, much sharper)
+    static readonly string[][] Glyphs3 = new string[][]
     {
         new string[] { "###", "..#", "###", "#..", "###" },   // 2
-        new string[] { "###", "#..", "##.", "#..", "#.." },   // F
+        new string[] { "###", "#..", "###", "#..", "#.." },   // F
         new string[] { "###", "#.#", "###", "#.#", "#.#" }    // A
     };
 
-    // Draws the label as crisp filled cells, centred inside 'area'
+    static readonly string[][] Glyphs4 = new string[][]
+    {
+        new string[] { "####", "...#", "####", "#...", "####" }, // 2
+        new string[] { "####", "#...", "####", "#...", "#..." }, // F
+        new string[] { "####", "#..#", "####", "#..#", "#..#" }  // A
+    };
+
+    // Draws the label as crisp pixel-aligned filled cells, centred inside 'area'
     static void DrawLabel(Graphics g, Rectangle area, Color color)
     {
-        const int cols = 11, rows = 5;     // 3 letters x 3 columns + 2 gap columns
-        int cw = Math.Max(1, area.Width / cols);
-        int ch = Math.Max(1, Math.Min(area.Height / rows, (int)Math.Round(cw * 1.6)));
+        const int rows = 5;
+        string[][] glyphs;
+        int gw, cols, cw, totalH;
+
+        if (area.Width >= 22)
+        {
+            glyphs = Glyphs3;
+            gw = 3;
+            cols = 11; // 3 * 3 + 2 gaps
+            cw = Math.Max(1, area.Width / cols);
+            totalH = Math.Min(area.Height - (area.Height >= 20 ? 2 : 0), Math.Max(rows, (int)Math.Round(cw * rows * 1.65)));
+        }
+        else if (area.Width >= 14)
+        {
+            glyphs = Glyphs4;
+            gw = 4;
+            cols = 14; // 3 * 4 + 2 gaps
+            cw = 1;
+            totalH = Math.Min(area.Height - 2, Math.Max(10, (int)Math.Round(area.Height * 0.74)));
+        }
+        else
+        {
+            glyphs = Glyphs3;
+            gw = 3;
+            cols = 11;
+            cw = 1;
+            totalH = Math.Min(area.Height, Math.Max(5, (int)Math.Round(area.Height * 0.75)));
+        }
+
+        // Distribute height across 5 rows, favoring open vertical stem rows (1 and 3) first
+        int baseH = totalH / rows;
+        int rem = totalH % rows;
+        int[] order = new int[] { 1, 3, 0, 4, 2 };
+        int[] rh = new int[] { baseH, baseH, baseH, baseH, baseH };
+        for (int k = 0; k < rem; k++) rh[order[k]]++;
+
+        int usedH = 0;
+        for (int r = 0; r < rows; r++) usedH += rh[r];
         int x0 = area.X + (area.Width - cols * cw) / 2;
-        int y0 = area.Y + (area.Height - rows * ch) / 2;
+        int y0 = area.Y + (area.Height - usedH) / 2;
+
         SmoothingMode old = g.SmoothingMode;
         g.SmoothingMode = SmoothingMode.None;
         using (SolidBrush brush = new SolidBrush(color))
         {
-            for (int gi = 0; gi < Glyphs.Length; gi++)
+            for (int gi = 0; gi < glyphs.Length; gi++)
+            {
+                int cy = y0;
                 for (int r = 0; r < rows; r++)
-                    for (int c = 0; c < 3; c++)
-                        if (Glyphs[gi][r][c] == '#')
-                            g.FillRectangle(brush, x0 + (gi * 4 + c) * cw, y0 + r * ch, cw, ch);
+                {
+                    int h = rh[r];
+                    for (int c = 0; c < gw; c++)
+                        if (glyphs[gi][r][c] == '#')
+                            g.FillRectangle(brush, x0 + (gi * (gw + 1) + c) * cw, cy, cw, h);
+                    cy += h;
+                }
+            }
         }
         g.SmoothingMode = old;
     }
@@ -2649,9 +2700,9 @@ class PopupForm : Form
         Controls.Add(footer);
 
         lblSecs.AutoSize = false;
-        lblSecs.Font = Fonts.Small;
+        lblSecs.Font = Fonts.Secs;
         lblSecs.TextAlign = ContentAlignment.MiddleLeft;
-        lblSecs.SetBounds(10, 9, 30, 20);
+        lblSecs.SetBounds(10, 6, CodeList.RowW - 20, 20);
         footer.Controls.Add(lblSecs);
 
         status.AutoSize = false;
@@ -2864,22 +2915,24 @@ class PopupForm : Form
     {
         bool hasAccounts = accounts.Count > 0;
         int totalW = CodeList.RowW;
+        int topOff = hasAccounts ? 22 : 0;
+        int footerH = FooterH + topOff;
         int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
-        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - FooterH - 24);
+        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - 24);
         int listH = Math.Min(rawH, maxH);
         list.SetBounds(1, 1, totalW, listH);
-        footer.SetBounds(1, 1 + listH, totalW, FooterH);
+        footer.SetBounds(1, 1 + listH, totalW, footerH);
         lblSecs.Visible = hasAccounts;
-        int sx = hasAccounts ? 42 : 10;
+        if (hasAccounts) lblSecs.SetBounds(10, 6, totalW - 20, 20);
         int rightEdge = btnUpdate.Visible ? (totalW - 128) : (totalW - 64);
-        status.SetBounds(sx, 10, Math.Max(40, rightEdge - sx), 20);
-        btnUpdate.SetBounds(totalW - 122, 8, 56, 22);
-        btnImport.SetBounds(totalW - 60, 8, 24, 22);
-        btnExport.SetBounds(totalW - 34, 8, 24, 22);
-        tbName.SetBounds(10, 40, 88, 24);
-        tbKey.SetBounds(104, 40, totalW - 168, 24);
-        btnAdd.SetBounds(totalW - 58, 39, 48, tbName.Height + 2);
-        ClientSize = new Size(totalW + 2, listH + FooterH + 2);
+        status.SetBounds(10, 10 + topOff, Math.Max(40, rightEdge - 10), 20);
+        btnUpdate.SetBounds(totalW - 122, 8 + topOff, 56, 22);
+        btnImport.SetBounds(totalW - 60, 8 + topOff, 24, 22);
+        btnExport.SetBounds(totalW - 34, 8 + topOff, 24, 22);
+        tbName.SetBounds(10, 40 + topOff, 88, 24);
+        tbKey.SetBounds(104, 40 + topOff, totalW - 168, 24);
+        btnAdd.SetBounds(totalW - 58, 39 + topOff, 48, tbName.Height + 2);
+        ClientSize = new Size(totalW + 2, listH + footerH + 2);
     }
 
     void UpdateCodes()
@@ -5173,6 +5226,7 @@ class UpdateForm : Form
         btnInstall.BackColor = pal.Blue;
         btnInstall.ForeColor = Color.White;
         btnInstall.Cursor = Cursors.Hand;
+        btnInstall.TabIndex = 0;
         btnInstall.SetBounds(190, 226, 148, 30);
         btnInstall.Click += delegate { StartDownloadAndInstall(); };
         Controls.Add(btnInstall);
@@ -5186,6 +5240,7 @@ class UpdateForm : Form
         btnClose.BackColor = pal.RowAlt;
         btnClose.ForeColor = pal.Name;
         btnClose.Cursor = Cursors.Hand;
+        btnClose.TabIndex = 1;
         btnClose.SetBounds(346, 226, 78, 30);
         btnClose.Click += delegate
         {
@@ -5194,7 +5249,9 @@ class UpdateForm : Form
         };
         Controls.Add(btnClose);
 
+        AcceptButton = btnInstall;
         CancelButton = btnClose;
+        Shown += delegate { btnInstall.Focus(); };
         FormClosing += delegate { cancelRequested = true; };
     }
 
