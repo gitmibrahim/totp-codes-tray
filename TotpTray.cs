@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -2459,6 +2459,7 @@ class PopupForm : Form
     readonly Button btnAdd = new Button();
     readonly Button btnImport = new Button();
     readonly Button btnExport = new Button();
+    readonly Button btnUpdate = new Button();
     readonly ToolTip tip = new ToolTip();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     Palette pal = Palette.Light;
@@ -2467,6 +2468,7 @@ class PopupForm : Form
     public int LastHideTick;
     public event Action ImportRequested;
     public event Action ExportRequested;
+    public event Action UpdateRequested;
     public event Action HotKeyPressed;
 
     public PopupForm(List<Account> accounts)
@@ -2518,6 +2520,19 @@ class PopupForm : Form
         btnExport.Click += delegate { if (ExportRequested != null) ExportRequested(); };
         footer.Controls.Add(btnExport);
         tip.SetToolTip(btnExport, "Export accounts...");
+
+        btnUpdate.Text = "Update";
+        btnUpdate.Font = Fonts.Small;
+        btnUpdate.FlatStyle = FlatStyle.Flat;
+        btnUpdate.FlatAppearance.BorderSize = 0;
+        btnUpdate.ForeColor = Color.White;
+        btnUpdate.Cursor = Cursors.Hand;
+        btnUpdate.TabStop = false;
+        btnUpdate.Visible = false;
+        btnUpdate.SetBounds(CodeList.RowW - 122, 8, 56, 22);
+        btnUpdate.Click += delegate { if (UpdateRequested != null) UpdateRequested(); };
+        footer.Controls.Add(btnUpdate);
+        tip.SetToolTip(btnUpdate, "Install available update...");
 
         ConfigureInput(tbName, "Name", 10, 88, 0);
         ConfigureInput(tbKey, "Key", 104, 110, 1);
@@ -2589,6 +2604,9 @@ class PopupForm : Form
         btnExport.FlatAppearance.MouseDownBackColor = pal.Sel;
         btnExport.ForeColor = pal.Blue;
         btnExport.Invalidate();
+        btnUpdate.BackColor = pal.Green;
+        btnUpdate.ForeColor = Color.White;
+        btnUpdate.Invalidate();
         list.Pal = pal;
         SetStatus("Add account", false, false);
         footer.Invalidate();
@@ -2725,6 +2743,21 @@ class PopupForm : Form
         else ShowPopup();
     }
 
+    public void SetUpdateAvailable(Version version)
+    {
+        if (version != null)
+        {
+            btnUpdate.Visible = true;
+            tip.SetToolTip(btnUpdate, "Install update " + Updater.FormatVersion(version) + "...");
+            status.Width = CodeList.RowW - 136;
+        }
+        else
+        {
+            btnUpdate.Visible = false;
+            status.Width = CodeList.RowW - 74;
+        }
+    }
+
     public void ShowPopup()
     {
         if (!Visible)
@@ -2736,13 +2769,25 @@ class PopupForm : Form
         LayoutPopup();
         Location = PopupLocation();
         UpdateCodes();
-        if (list.Selected < 0) list.SelectRow(0);
-        ActiveControl = list;
-        timer.Start();
-        Show();
-        Win32.ForceForeground(Handle);
-        Activate();
-        list.Focus();
+        if (accounts.Count == 0)
+        {
+            ActiveControl = tbKey;
+            timer.Start();
+            Show();
+            Win32.ForceForeground(Handle);
+            Activate();
+            tbKey.Focus();
+        }
+        else
+        {
+            if (list.Selected < 0) list.SelectRow(0);
+            ActiveControl = list;
+            timer.Start();
+            Show();
+            Win32.ForceForeground(Handle);
+            Activate();
+            list.Focus();
+        }
     }
 
     public void RefreshAfterImport(int added)
@@ -5049,6 +5094,7 @@ class TrayApp : ApplicationContext
         popup = new PopupForm(accounts);
         popup.ImportRequested += OpenImportDialog;
         popup.ExportRequested += OpenExportDialog;
+        popup.UpdateRequested += delegate { if (availableUpdate != null) OpenUpdateDialog(availableUpdate); };
         IntPtr warm = popup.Handle;             // create the window now so the first click/hotkey is instant
         GC.KeepAlive(warm);
 
@@ -5178,6 +5224,7 @@ class TrayApp : ApplicationContext
                         bool isNewAlert = (availableUpdate == null || availableUpdate.RemoteVersion != info.RemoteVersion);
                         availableUpdate = info;
                         UpdateMenuLabel();
+                        popup.SetUpdateAvailable(info.RemoteVersion);
                         if (manual)
                         {
                             OpenUpdateDialog(info);
