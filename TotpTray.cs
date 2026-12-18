@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.5.0")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyVersion("1.0.6.0")]
+[assembly: AssemblyFileVersion("1.0.6.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -2463,9 +2463,9 @@ class HotKeyManager : IDisposable
     public void Dispose() { Clear(); }
 }
 
-// Single left-side vertical birthday-candle countdown rail (outside scroll scope):
-// hue shifts every second from blue (215°) -> red (0°), shrinking upward toward the top
-// with a flickering candle flame and firework sparkles at the burning tip.
+// Single left-side vertical countdown rail (outside scroll scope):
+// continuously transitions hue from blue (215°) -> red (0°), shrinking upward toward the top
+// with firework sparkles at the active tip.
 class CountdownRail : Panel
 {
     public const int RailW = 36;
@@ -2482,7 +2482,6 @@ class CountdownRail : Panel
     readonly Random rng = new Random();
     int lastTickMs = Environment.TickCount;
     int lastSecond = -1;
-    double animPhase;
 
     public CountdownRail()
     {
@@ -2543,11 +2542,10 @@ class CountdownRail : Panel
         float dt = unchecked(now - lastTickMs) / 1000f;
         lastTickMs = now;
         if (dt <= 0f || dt > 0.2f) dt = 0.045f;
-        animPhase += dt * 14.0;
 
         double left = 30.0 - (CodeList.NowSeconds() % 30.0);
         int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
-        double hue = 215.0 * (secs - 1) / 29.0;
+        double hue = 215.0 * (left / 30.0);
         Color accent = HsvToColor(hue, 0.90, 0.98);
 
         int trackTop = 30;
@@ -2598,8 +2596,8 @@ class CountdownRail : Panel
 
         double left = 30.0 - (CodeList.NowSeconds() % 30.0);
         int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
-        // Blue (215°) at 30s -> Cyan -> Green -> Yellow -> Orange -> Red (0°) at 1s
-        double hue = 215.0 * (secs - 1) / 29.0;
+        // Continuous smooth transition: Blue (215°) at 30s -> Cyan -> Green -> Yellow -> Orange -> Red (0°) at 0s
+        double hue = 215.0 * (left / 30.0);
         bool isDark = Pal.Bg.GetBrightness() < 0.5f;
         Color barColor = HsvToColor(hue, 0.88, isDark ? 0.98 : 0.86);
         Color textColor = HsvToColor(hue, 0.92, isDark ? 0.98 : 0.72);
@@ -2616,48 +2614,25 @@ class CountdownRail : Panel
         int trackTop = 30;
         int trackBottom = Math.Max(trackTop + 10, Height - 14);
         int trackH = trackBottom - trackTop;
-        int barW = 10;
-        int barX = (Width - barW) / 2;
+        float barW = 5f;
+        float barX = (Width - barW) / 2f;
         float barH = (float)(trackH * left / 30.0);
         float tipY = trackTop + barH;
-        float cx = barX + barW / 2f;
 
-        // Track background
-        using (SolidBrush track = new SolidBrush(Color.FromArgb(isDark ? 90 : 120, Pal.Border)))
-            g.FillRectangle(track, barX, trackTop, barW, trackH);
+        // Smooth thin rounded track background
+        using (GraphicsPath tp = CapsulePath(barX, trackTop, barW, trackH))
+        using (SolidBrush track = new SolidBrush(Color.FromArgb(isDark ? 90 : 115, Pal.Border)))
+            g.FillPath(track, tp);
 
-        // Filled candle bar anchored at top, shrinking upward toward the top
+        // Smooth thin regular bar anchored at top, shrinking upward toward the top
         if (barH >= 2f)
         {
-            RectangleF fillRc = new RectangleF(barX, trackTop, barW, barH);
+            using (GraphicsPath fp = CapsulePath(barX, trackTop, barW, barH))
             using (SolidBrush fill = new SolidBrush(barColor))
-                g.FillRectangle(fill, fillRc);
-
-            // Diagonal birthday-candle stripe accents clipped inside the bar
-            GraphicsState st = g.Save();
-            g.SetClip(fillRc);
-            using (Pen stripe = new Pen(Color.FromArgb(72, Color.White), 2f))
-            {
-                for (float sy = trackTop - barW; sy < tipY + barW; sy += 10f)
-                    g.DrawLine(stripe, barX - 2, sy + 6, barX + barW + 2, sy);
-            }
-            g.Restore(st);
+                g.FillPath(fill, fp);
         }
 
-        // Subtle candle flame halo & flickering teardrop at the burning tip
-        float flicker = (float)Math.Sin(animPhase) * 1.1f;
-        float flameW = 7f + (float)Math.Cos(animPhase * 1.3) * 0.8f;
-        float flameH = 10f + flicker;
-        using (SolidBrush h1 = new SolidBrush(Color.FromArgb(45, 255, 210, 75)))
-            g.FillEllipse(h1, cx - 12, tipY - 12, 24, 24);
-        using (SolidBrush h2 = new SolidBrush(Color.FromArgb(95, barColor)))
-            g.FillEllipse(h2, cx - 7, tipY - 7, 14, 14);
-        using (SolidBrush outer = new SolidBrush(Color.FromArgb(245, 255, 165, 35)))
-            g.FillEllipse(outer, cx - flameW / 2f, tipY - flameH * 0.45f, flameW, flameH);
-        using (SolidBrush inner = new SolidBrush(Color.FromArgb(255, 255, 248, 195)))
-            g.FillEllipse(inner, cx - flameW * 0.25f, tipY - flameH * 0.2f, flameW * 0.5f, flameH * 0.52f);
-
-        // Firework / sparkle particles
+        // Firework / sparkle particles only (no candle flame)
         for (int i = 0; i < sparks.Count; i++)
         {
             Spark sp = sparks[i];
@@ -2680,6 +2655,17 @@ class CountdownRail : Panel
                     g.FillEllipse(b, sp.X - d / 2f, sp.Y - d / 2f, d, d);
             }
         }
+    }
+
+    static GraphicsPath CapsulePath(float x, float y, float w, float h)
+    {
+        float d = Math.Min(w, h);
+        GraphicsPath p = new GraphicsPath();
+        if (d <= 0.5f) { p.AddRectangle(new RectangleF(x, y, w, h)); return p; }
+        p.AddArc(x, y, d, d, 180, 180);
+        p.AddArc(x, y + h - d, d, d, 0, 180);
+        p.CloseFigure();
+        return p;
     }
 }
 
