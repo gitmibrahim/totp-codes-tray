@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.7.0")]
-[assembly: AssemblyFileVersion("1.0.7.0")]
+[assembly: AssemblyVersion("1.0.8.0")]
+[assembly: AssemblyFileVersion("1.0.8.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -1964,7 +1964,8 @@ static class Art
 
 // ---------------------------------------------------------------- the code list (owner-drawn)
 
-// One control paints every row: name, code, and transient "Copied" state.
+// One control paints every row edge-to-edge (name, code, transient "Copied" state)
+// plus a pinned 3px left-edge countdown bar with firework sparkles overlaid outside scroll scope.
 class CodeList : Panel
 {
     public const int RowW = 278;
@@ -1973,11 +1974,23 @@ class CodeList : Panel
     static readonly TextFormatFlags LeftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
 
+    struct Spark
+    {
+        public float X, Y, Vx, Vy, Life, MaxLife, Size;
+        public Color Color;
+        public bool Star;
+    }
+
     public List<Account> Items = new List<Account>();
     public int Selected = -1;
     public Palette Pal = Palette.Light;
     public event Action<Account> RowActivated;
     int scrollOffset = 0;
+
+    readonly List<Spark> sparks = new List<Spark>();
+    readonly Random rng = new Random();
+    int lastTickMs = Environment.TickCount;
+    int lastSecond = -1;
 
     public CodeList()
     {
@@ -2060,6 +2073,79 @@ class CodeList : Panel
         return code.Length == 6 ? code.Substring(0, 3) + " " + code.Substring(3) : code;
     }
 
+    public void ResetAnimation()
+    {
+        lastTickMs = Environment.TickCount;
+        lastSecond = -1;
+        sparks.Clear();
+    }
+
+    void EmitBurst(float cx, float cy, int count, Color accent, float speedScale)
+    {
+        Color[] palette = new Color[]
+        {
+            Color.White,
+            Color.FromArgb(255, 232, 120),
+            Color.FromArgb(255, 168, 55),
+            accent
+        };
+        for (int i = 0; i < count; i++)
+        {
+            // Spray mostly rightward/up-down so sparkles shine cleanly inside the list edge
+            double ang = (rng.NextDouble() * Math.PI * 1.1) - (Math.PI * 0.55);
+            float spd = (18f + (float)rng.NextDouble() * 44f) * speedScale;
+            Spark sp = new Spark();
+            sp.X = cx + (float)rng.NextDouble() * 2.5f;
+            sp.Y = cy + ((float)rng.NextDouble() - 0.5f) * 3f;
+            sp.Vx = (float)Math.Cos(ang) * spd * 0.7f;
+            sp.Vy = (float)Math.Sin(ang) * spd * 0.55f - 8f;
+            sp.MaxLife = 0.28f + (float)rng.NextDouble() * 0.42f;
+            sp.Life = sp.MaxLife;
+            sp.Size = 1.4f + (float)rng.NextDouble() * 1.8f;
+            sp.Color = palette[rng.Next(palette.Length)];
+            sp.Star = rng.Next(3) == 0;
+            sparks.Add(sp);
+        }
+        if (sparks.Count > 56) sparks.RemoveRange(0, sparks.Count - 56);
+    }
+
+    public void TickAnimation()
+    {
+        if (Items.Count == 0 || Height <= 0) return;
+        int now = Environment.TickCount;
+        float dt = unchecked(now - lastTickMs) / 1000f;
+        lastTickMs = now;
+        if (dt <= 0f || dt > 0.2f) dt = 0.045f;
+
+        double left = 30.0 - (NowSeconds() % 30.0);
+        int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
+        Color accent = left <= 5.0 ? Pal.Red : Pal.Blue;
+        float tipY = (float)(Height * left / 30.0);
+
+        for (int i = sparks.Count - 1; i >= 0; i--)
+        {
+            Spark sp = sparks[i];
+            sp.Life -= dt;
+            if (sp.Life <= 0f) { sparks.RemoveAt(i); continue; }
+            sp.Vy += 48f * dt;
+            sp.X += sp.Vx * dt;
+            sp.Y += sp.Vy * dt;
+            sparks[i] = sp;
+        }
+
+        if (rng.Next(100) < 70)
+            EmitBurst(2f, tipY, 1, accent, 0.6f);
+
+        if (secs != lastSecond)
+        {
+            int burst = (secs == 30) ? 12 : (secs <= 5 ? 8 : 4);
+            EmitBurst(2f, tipY, burst, accent, secs == 30 ? 1.1f : 0.85f);
+            lastSecond = secs;
+        }
+
+        Invalidate();
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
@@ -2082,10 +2168,10 @@ class CodeList : Panel
             Color bg = (i == Selected) ? Pal.Sel : ((i % 2 == 0) ? Pal.Bg : Pal.RowAlt);
             using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, 0, y, RowW, RowH);
 
-            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(6, y + 6, RowW - 20, 22), Pal.Name,
+            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(16, y + 6, RowW - 30, 22), Pal.Name,
                 LeftFlags | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, a.Hmac == null ? "invalid key" : Group(a.Code), Fonts.Code,
-                new Rectangle(4, y + 25, 190, 32), Pal.Text, LeftFlags);
+                new Rectangle(14, y + 25, 190, 32), Pal.Text, LeftFlags);
 
             if (utc < a.CopiedUntil)
             {
@@ -2109,6 +2195,43 @@ class CodeList : Panel
             using (SolidBrush sb = new SolidBrush(Pal.Border))
                 g.FillRectangle(sb, RowW - 3, thumbY, 3, thumbH);
         }
+
+        // Pinned 3px left-edge countdown bar (outside scroll scope, seamlessly overlaid edge-to-edge)
+        double left = 30.0 - (NowSeconds() % 30.0);
+        Color accent = left <= 5.0 ? Pal.Red : Pal.Blue;
+        float barH = (float)(Height * left / 30.0);
+        if (barH >= 1f)
+        {
+            using (SolidBrush bar = new SolidBrush(accent))
+                g.FillRectangle(bar, 0, 0, 3f, barH);
+        }
+
+        // Firework sparkles at the moving tip
+        SmoothingMode oldSm = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        for (int i = 0; i < sparks.Count; i++)
+        {
+            Spark sp = sparks[i];
+            float frac = Math.Max(0f, Math.Min(1f, sp.Life / sp.MaxLife));
+            int alpha = (int)(frac * 255);
+            Color c = Color.FromArgb(alpha, sp.Color);
+            if (sp.Star)
+            {
+                float r = sp.Size * (0.7f + 0.6f * frac);
+                using (Pen p = new Pen(c, 1.3f))
+                {
+                    g.DrawLine(p, sp.X - r, sp.Y, sp.X + r, sp.Y);
+                    g.DrawLine(p, sp.X, sp.Y - r, sp.X, sp.Y + r);
+                }
+            }
+            else
+            {
+                float d = sp.Size * (0.5f + 0.7f * frac);
+                using (SolidBrush b = new SolidBrush(c))
+                    g.FillEllipse(b, sp.X - d / 2f, sp.Y - d / 2f, d, d);
+            }
+        }
+        g.SmoothingMode = oldSm;
     }
 }
 
@@ -2463,185 +2586,6 @@ class HotKeyManager : IDisposable
     public void Dispose() { Clear(); }
 }
 
-// Single left-side vertical countdown rail (outside scroll scope):
-// blends seamlessly with the popup (no side border), blue bar turning red in the last 5 seconds,
-// shrinking upward toward the top with firework sparkles at the active tip.
-class CountdownRail : Panel
-{
-    public const int RailW = 26;
-    public Palette Pal = Palette.Light;
-
-    struct Spark
-    {
-        public float X, Y, Vx, Vy, Life, MaxLife, Size;
-        public Color Color;
-        public bool Star;
-    }
-
-    readonly List<Spark> sparks = new List<Spark>();
-    readonly Random rng = new Random();
-    int lastTickMs = Environment.TickCount;
-    int lastSecond = -1;
-
-    public CountdownRail()
-    {
-        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-    }
-
-    void EmitBurst(float cx, float cy, int count, Color accent, float speedScale)
-    {
-        Color[] palette = new Color[]
-        {
-            Color.White,
-            Color.FromArgb(255, 232, 120),
-            Color.FromArgb(255, 168, 55),
-            accent
-        };
-        for (int i = 0; i < count; i++)
-        {
-            double ang = rng.NextDouble() * Math.PI * 2.0;
-            float spd = (18f + (float)rng.NextDouble() * 44f) * speedScale;
-            Spark sp = new Spark();
-            sp.X = cx + ((float)rng.NextDouble() - 0.5f) * 4f;
-            sp.Y = cy + ((float)rng.NextDouble() - 0.5f) * 3f;
-            sp.Vx = (float)Math.Cos(ang) * spd * 0.65f;
-            sp.Vy = (float)Math.Sin(ang) * spd * 0.55f - 10f;
-            sp.MaxLife = 0.30f + (float)rng.NextDouble() * 0.45f;
-            sp.Life = sp.MaxLife;
-            sp.Size = 1.4f + (float)rng.NextDouble() * 1.8f;
-            sp.Color = palette[rng.Next(palette.Length)];
-            sp.Star = rng.Next(3) == 0;
-            sparks.Add(sp);
-        }
-        if (sparks.Count > 64) sparks.RemoveRange(0, sparks.Count - 64);
-    }
-
-    public void TickAnimation()
-    {
-        int now = Environment.TickCount;
-        float dt = unchecked(now - lastTickMs) / 1000f;
-        lastTickMs = now;
-        if (dt <= 0f || dt > 0.2f) dt = 0.045f;
-
-        double left = 30.0 - (CodeList.NowSeconds() % 30.0);
-        int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
-        Color accent = left <= 5.0 ? Pal.Red : Pal.Blue;
-
-        int trackTop = 26;
-        int trackBottom = Math.Max(trackTop + 10, Height - 6);
-        int trackH = trackBottom - trackTop;
-        float cx = Width / 2f;
-        float tipY = trackTop + (float)(trackH * left / 30.0);
-
-        // Update existing sparks
-        for (int i = sparks.Count - 1; i >= 0; i--)
-        {
-            Spark sp = sparks[i];
-            sp.Life -= dt;
-            if (sp.Life <= 0f) { sparks.RemoveAt(i); continue; }
-            sp.Vy += 52f * dt; // gentle gravity
-            sp.X += sp.Vx * dt;
-            sp.Y += sp.Vy * dt;
-            sparks[i] = sp;
-        }
-
-        // Emit gentle continuous candle sparkles
-        if (rng.Next(100) < 75)
-            EmitBurst(cx, tipY, 1, accent, 0.65f);
-
-        // Firework burst on every second tick (bigger burst on reset or final 5 seconds)
-        if (secs != lastSecond)
-        {
-            int burst = (secs == 30) ? 14 : (secs <= 5 ? 9 : 5);
-            EmitBurst(cx, tipY, burst, accent, secs == 30 ? 1.15f : 0.9f);
-            lastSecond = secs;
-        }
-
-        Invalidate();
-    }
-
-    public void ResetTiming()
-    {
-        lastTickMs = Environment.TickCount;
-        lastSecond = -1;
-        sparks.Clear();
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        Graphics g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(Pal.Bg);
-
-        double left = 30.0 - (CodeList.NowSeconds() % 30.0);
-        int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
-        bool urgent = left <= 5.0;
-        bool isDark = Pal.Bg.GetBrightness() < 0.5f;
-        Color barColor = urgent ? Pal.Red : Pal.Blue;
-
-        // Pinned seconds counter at top (seamless, no right border)
-        TextRenderer.DrawText(g, secs + "s", Fonts.Small,
-            new Rectangle(0, 4, Width, 19), barColor,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-
-        int trackTop = 26;
-        int trackBottom = Math.Max(trackTop + 10, Height - 6);
-        int trackH = trackBottom - trackTop;
-        float barW = 4f;
-        float barX = (Width - barW) / 2f;
-        float barH = (float)(trackH * left / 30.0);
-        float tipY = trackTop + barH;
-
-        // Smooth thin rounded track background
-        using (GraphicsPath tp = CapsulePath(barX, trackTop, barW, trackH))
-        using (SolidBrush track = new SolidBrush(Color.FromArgb(isDark ? 90 : 115, Pal.Border)))
-            g.FillPath(track, tp);
-
-        // Smooth thin regular bar anchored at top, shrinking upward toward the top
-        if (barH >= 2f)
-        {
-            using (GraphicsPath fp = CapsulePath(barX, trackTop, barW, barH))
-            using (SolidBrush fill = new SolidBrush(barColor))
-                g.FillPath(fill, fp);
-        }
-
-        // Firework / sparkle particles only (no candle flame)
-        for (int i = 0; i < sparks.Count; i++)
-        {
-            Spark sp = sparks[i];
-            float frac = Math.Max(0f, Math.Min(1f, sp.Life / sp.MaxLife));
-            int alpha = (int)(frac * 255);
-            Color c = Color.FromArgb(alpha, sp.Color);
-            if (sp.Star)
-            {
-                float r = sp.Size * (0.7f + 0.6f * frac);
-                using (Pen p = new Pen(c, 1.3f))
-                {
-                    g.DrawLine(p, sp.X - r, sp.Y, sp.X + r, sp.Y);
-                    g.DrawLine(p, sp.X, sp.Y - r, sp.X, sp.Y + r);
-                }
-            }
-            else
-            {
-                float d = sp.Size * (0.5f + 0.7f * frac);
-                using (SolidBrush b = new SolidBrush(c))
-                    g.FillEllipse(b, sp.X - d / 2f, sp.Y - d / 2f, d, d);
-            }
-        }
-    }
-
-    static GraphicsPath CapsulePath(float x, float y, float w, float h)
-    {
-        float d = Math.Min(w, h);
-        GraphicsPath p = new GraphicsPath();
-        if (d <= 0.5f) { p.AddRectangle(new RectangleF(x, y, w, h)); return p; }
-        p.AddArc(x, y, d, d, 180, 180);
-        p.AddArc(x, y + h - d, d, d, 0, 180);
-        p.CloseFigure();
-        return p;
-    }
-}
-
 // ---------------------------------------------------------------- the popup window
 
 class PopupForm : Form
@@ -2655,9 +2599,9 @@ class PopupForm : Form
     static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
 
     readonly List<Account> accounts;
-    readonly CountdownRail rail = new CountdownRail();
     readonly CodeList list = new CodeList();
     readonly Panel footer = new Panel();
+    readonly Label lblSecs = new Label();
     readonly Label status = new Label();
     readonly TextBox tbName = new TextBox();
     readonly TextBox tbKey = new TextBox();
@@ -2671,7 +2615,8 @@ class PopupForm : Form
     IntPtr mouseHook = IntPtr.Zero;
     Palette pal = Palette.Light;
     IntPtr prevForeground = IntPtr.Zero;
-    bool hadCopiedVisible;
+    int lastShownSecs = -1;
+    bool lastShownUrgent;
 
     public int LastHideTick;
     public event Action ImportRequested;
@@ -2691,9 +2636,6 @@ class PopupForm : Form
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
 
-        rail.TabStop = false;
-        Controls.Add(rail);
-
         list.Items = accounts;
         list.RowActivated += delegate(Account a) { CopyAccount(a); };
         list.TabIndex = 0;
@@ -2706,9 +2648,15 @@ class PopupForm : Form
         };
         Controls.Add(footer);
 
+        lblSecs.AutoSize = false;
+        lblSecs.Font = Fonts.Small;
+        lblSecs.TextAlign = ContentAlignment.MiddleLeft;
+        lblSecs.SetBounds(10, 9, 30, 20);
+        footer.Controls.Add(lblSecs);
+
         status.AutoSize = false;
         status.Font = Fonts.Small;
-        status.SetBounds(10, 10, CodeList.RowW - 74, 20);
+        status.SetBounds(42, 10, CodeList.RowW - 106, 20);
         footer.Controls.Add(status);
 
         btnImport.Text = "";
@@ -2760,23 +2708,12 @@ class PopupForm : Form
         btnAdd.Click += delegate { AddAccount(); };
         footer.Controls.Add(btnAdd);
 
-        timer.Interval = 45;                // ~22 fps only while popup is open (smooth candle/sparkles)
+        timer.Interval = 45;                // ~22 fps only while popup is open (smooth edge bar & sparkles)
         timer.Tick += delegate
         {
-            long prevCounter = accounts.Count > 0 ? accounts[0].Counter : -1;
             UpdateCodes();
-            if (rail.Visible) rail.TickAnimation();
-
-            DateTime utc = DateTime.UtcNow;
-            bool anyCopied = false;
-            foreach (Account a in accounts)
-                if (utc < a.CopiedUntil) { anyCopied = true; break; }
-
-            if ((accounts.Count > 0 && accounts[0].Counter != prevCounter) || anyCopied != hadCopiedVisible)
-            {
-                hadCopiedVisible = anyCopied;
-                list.Invalidate();
-            }
+            UpdateCountdownLabel();
+            list.TickAnimation();
         };
 
         Deactivate += delegate { if (Visible) HidePopup(false); };
@@ -2835,10 +2772,10 @@ class PopupForm : Form
         btnUpdate.BackColor = pal.Green;
         btnUpdate.ForeColor = Color.White;
         btnUpdate.Invalidate();
-        rail.Pal = pal;
         list.Pal = pal;
+        lastShownSecs = -1;
+        UpdateCountdownLabel();
         SetStatus("Add account", false, false);
-        rail.Invalidate();
         footer.Invalidate();
         list.Invalidate();
     }
@@ -2907,19 +2844,35 @@ class PopupForm : Form
         status.ForeColor = error ? pal.Red : (ok ? pal.Green : pal.Muted);
     }
 
+    void UpdateCountdownLabel()
+    {
+        if (accounts.Count == 0) { lblSecs.Visible = false; return; }
+        lblSecs.Visible = true;
+        double left = 30.0 - (CodeList.NowSeconds() % 30.0);
+        int secs = Math.Max(1, Math.Min(30, (int)Math.Ceiling(left)));
+        bool urgent = left <= 5.0;
+        if (secs != lastShownSecs || urgent != lastShownUrgent)
+        {
+            lastShownSecs = secs;
+            lastShownUrgent = urgent;
+            lblSecs.Text = secs + "s";
+            lblSecs.ForeColor = urgent ? pal.Red : pal.Blue;
+        }
+    }
+
     void LayoutPopup()
     {
         bool hasAccounts = accounts.Count > 0;
-        int railW = hasAccounts ? CountdownRail.RailW : 0;
-        int totalW = railW + CodeList.RowW;
-        rail.Visible = hasAccounts;
+        int totalW = CodeList.RowW;
         int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
         int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - FooterH - 24);
         int listH = Math.Min(rawH, maxH);
-        if (hasAccounts) rail.SetBounds(1, 1, railW, listH);
-        list.SetBounds(1 + railW, 1, CodeList.RowW, listH);
+        list.SetBounds(1, 1, totalW, listH);
         footer.SetBounds(1, 1 + listH, totalW, FooterH);
-        status.SetBounds(10, 10, btnUpdate.Visible ? (totalW - 136) : (totalW - 74), 20);
+        lblSecs.Visible = hasAccounts;
+        int sx = hasAccounts ? 42 : 10;
+        int rightEdge = btnUpdate.Visible ? (totalW - 128) : (totalW - 64);
+        status.SetBounds(sx, 10, Math.Max(40, rightEdge - sx), 20);
         btnUpdate.SetBounds(totalW - 122, 8, 56, 22);
         btnImport.SetBounds(totalW - 60, 8, 24, 22);
         btnExport.SetBounds(totalW - 34, 8, 24, 22);
@@ -2946,7 +2899,6 @@ class PopupForm : Form
         try { Clipboard.SetDataObject(a.Code, true); }
         catch (ExternalException) { try { Clipboard.SetText(a.Code); } catch (ExternalException) { } }
         a.CopiedUntil = DateTime.UtcNow.AddSeconds(1.3);
-        hadCopiedVisible = true;
         list.Invalidate();
         return true;
     }
@@ -3052,7 +3004,9 @@ class PopupForm : Form
         LayoutPopup();
         Location = PopupLocation();
         UpdateCodes();
-        rail.ResetTiming();
+        lastShownSecs = -1;
+        UpdateCountdownLabel();
+        list.ResetAnimation();
         if (accounts.Count == 0)
         {
             ActiveControl = tbKey;
