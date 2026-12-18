@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("1.0.4.0")]
+[assembly: AssemblyFileVersion("1.0.4.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -1964,11 +1964,11 @@ static class Art
 
 // ---------------------------------------------------------------- the code list (owner-drawn)
 
-// One control paints every row: name, code, seconds left and the countdown bar.
+// One control paints every row: name, code, and transient "Copied" state.
 class CodeList : Panel
 {
     public const int RowW = 278;
-    public const int RowH = 72;
+    public const int RowH = 62;
     static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     static readonly TextFormatFlags LeftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -2071,10 +2071,6 @@ class CodeList : Panel
             return;
         }
 
-        double left = 30.0 - (NowSeconds() % 30.0);
-        bool urgent = left <= 5.0;
-        int secs = (int)Math.Ceiling(left);
-        int barW = (int)(RowW * left / 30.0);
         DateTime utc = DateTime.UtcNow;
 
         ClampScroll();
@@ -2086,19 +2082,22 @@ class CodeList : Panel
             Color bg = (i == Selected) ? Pal.Sel : ((i % 2 == 0) ? Pal.Bg : Pal.RowAlt);
             using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, 0, y, RowW, RowH);
 
-            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(14, y + 6, RowW - 28, 24), Pal.Name,
+            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(14, y + 6, RowW - 28, 22), Pal.Name,
                 LeftFlags | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, a.Hmac == null ? "invalid key" : Group(a.Code), Fonts.Code,
-                new Rectangle(12, y + 28, 190, 36), Pal.Text, LeftFlags);
+                new Rectangle(12, y + 25, 190, 32), Pal.Text, LeftFlags);
 
-            bool copied = utc < a.CopiedUntil;
-            string status = copied ? "Copied" : secs + "s";
-            Color sc = copied ? Pal.Green : (urgent ? Pal.Red : Pal.Muted);
-            TextRenderer.DrawText(g, status, Fonts.Secs, new Rectangle(RowW - 92, y + 34, 80, 24), sc,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            if (utc < a.CopiedUntil)
+            {
+                TextRenderer.DrawText(g, "Copied", Fonts.Secs, new Rectangle(RowW - 92, y + 29, 80, 24), Pal.Green,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            }
 
-            using (SolidBrush bar = new SolidBrush(urgent ? Pal.Red : Pal.Blue))
-                g.FillRectangle(bar, 0, y + RowH - 4, barW, 4);
+            if (i < Items.Count - 1)
+            {
+                using (Pen sep = new Pen(Pal.Border))
+                    g.DrawLine(sep, 0, y + RowH - 1, RowW, y + RowH - 1);
+            }
         }
 
         int totalH = Items.Count * RowH;
@@ -2464,6 +2463,43 @@ class HotKeyManager : IDisposable
     public void Dispose() { Clear(); }
 }
 
+// Single shared 30-second countdown strip pinned at the top of the popup.
+class CountdownHeader : Panel
+{
+    public const int BarH = 30;
+    public Palette Pal = Palette.Light;
+
+    public CountdownHeader()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        double left = 30.0 - (CodeList.NowSeconds() % 30.0);
+        bool urgent = left <= 5.0;
+        int secs = (int)Math.Ceiling(left);
+        int barW = (int)Math.Round(Width * left / 30.0);
+        Color accent = urgent ? Pal.Red : Pal.Blue;
+
+        g.Clear(Pal.RowAlt);
+
+        TextRenderer.DrawText(g, "Codes refresh in", Fonts.Small,
+            new Rectangle(14, 0, Width - 74, Height - 4), Pal.Muted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+        TextRenderer.DrawText(g, secs + "s", Fonts.Secs,
+            new Rectangle(Width - 68, 0, 54, Height - 4), accent,
+            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+        using (SolidBrush track = new SolidBrush(Pal.Border))
+            g.FillRectangle(track, 0, Height - 4, Width, 4);
+        using (SolidBrush fill = new SolidBrush(accent))
+            g.FillRectangle(fill, 0, Height - 4, barW, 4);
+    }
+}
+
 // ---------------------------------------------------------------- the popup window
 
 class PopupForm : Form
@@ -2477,6 +2513,7 @@ class PopupForm : Form
     static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
 
     readonly List<Account> accounts;
+    readonly CountdownHeader header = new CountdownHeader();
     readonly CodeList list = new CodeList();
     readonly Panel footer = new Panel();
     readonly Label status = new Label();
@@ -2510,6 +2547,9 @@ class PopupForm : Form
         ShowIcon = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
+
+        header.TabStop = false;
+        Controls.Add(header);
 
         list.Items = accounts;
         list.RowActivated += delegate(Account a) { CopyAccount(a); };
@@ -2578,7 +2618,7 @@ class PopupForm : Form
         footer.Controls.Add(btnAdd);
 
         timer.Interval = 250;               // only runs while the popup is open
-        timer.Tick += delegate { UpdateCodes(); list.Invalidate(); };
+        timer.Tick += delegate { UpdateCodes(); header.Invalidate(); list.Invalidate(); };
 
         Deactivate += delegate { if (Visible) HidePopup(false); };
 
@@ -2636,8 +2676,10 @@ class PopupForm : Form
         btnUpdate.BackColor = pal.Green;
         btnUpdate.ForeColor = Color.White;
         btnUpdate.Invalidate();
+        header.Pal = pal;
         list.Pal = pal;
         SetStatus("Add account", false, false);
+        header.Invalidate();
         footer.Invalidate();
         list.Invalidate();
     }
@@ -2708,12 +2750,16 @@ class PopupForm : Form
 
     void LayoutPopup()
     {
-        int rawH = accounts.Count == 0 ? EmptyH : accounts.Count * CodeList.RowH;
-        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - FooterH - 24);
+        bool hasAccounts = accounts.Count > 0;
+        int headerH = hasAccounts ? CountdownHeader.BarH : 0;
+        header.Visible = hasAccounts;
+        int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
+        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - headerH - FooterH - 24);
         int listH = Math.Min(rawH, maxH);
-        list.SetBounds(1, 1, CodeList.RowW, listH);
-        footer.SetBounds(1, 1 + listH, CodeList.RowW, FooterH);
-        ClientSize = new Size(CodeList.RowW + 2, listH + FooterH + 2);
+        if (hasAccounts) header.SetBounds(1, 1, CodeList.RowW, headerH);
+        list.SetBounds(1, 1 + headerH, CodeList.RowW, listH);
+        footer.SetBounds(1, 1 + headerH + listH, CodeList.RowW, FooterH);
+        ClientSize = new Size(CodeList.RowW + 2, headerH + listH + FooterH + 2);
     }
 
     void UpdateCodes()
