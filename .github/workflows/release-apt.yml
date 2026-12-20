@@ -22,8 +22,15 @@ jobs:
       deb_name: ${{ steps.meta.outputs.deb_name }}
       version: ${{ steps.meta.outputs.version }}
     steps:
+      # Use native git clone because this repository uses SHA-256 object format
+      # (actions/checkout@v4 initializes a SHA-1 repo and fails to fetch 64-char SHAs).
       - name: Checkout repository
-        uses: actions/checkout@v4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Build .deb package
         run: bash linux/build-deb.sh
