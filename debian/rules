@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_build:
+	python3 linux/totp_tray.py --write-icons debian/icons
+
+override_dh_auto_install:
+	install -d debian/totp-codes-tray/usr/share/totp-codes-tray
+	install -m 0644 linux/totp_core.py linux/art.py linux/qr_decoder.py linux/platform_linux.py debian/totp-codes-tray/usr/share/totp-codes-tray/
+	install -m 0755 linux/totp_tray.py debian/totp-codes-tray/usr/share/totp-codes-tray/
+	install -d debian/totp-codes-tray/usr/bin
+	ln -s /usr/share/totp-codes-tray/totp_tray.py debian/totp-codes-tray/usr/bin/totp-codes-tray
+	for sz in 16 24 32 48 64 128 256; do \
+		install -D -m 0644 debian/icons/totp-codes-tray-$$sz.png \
+			debian/totp-codes-tray/usr/share/icons/hicolor/$${sz}x$${sz}/apps/totp-codes-tray.png; \
+	done
+	install -D -m 0644 debian/totp-codes-tray.desktop \
+		debian/totp-codes-tray/usr/share/applications/totp-codes-tray.desktop
+
+override_dh_auto_clean:
+	rm -rf debian/icons
+	dh_auto_clean

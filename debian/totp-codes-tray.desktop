@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TOTP Codes Tray
+Comment=Lightweight system tray app for 2FA (TOTP) codes
+Exec=/usr/bin/totp-codes-tray
+Icon=totp-codes-tray
+Terminal=false
+Categories=Utility;Security;
+StartupNotify=false

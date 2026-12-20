@@ -1,0 +1,5 @@
+totp-codes-tray (1.0.11-1~noble1) noble; urgency=medium
+
+  * Initial Ubuntu PPA release.
+
+ -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 14:46:00 +0200
