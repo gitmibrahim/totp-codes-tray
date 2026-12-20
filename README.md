@@ -61,11 +61,11 @@ sudo apt install totp-codes-tray
 
 ### Option 2: Debian / Ubuntu `.deb` package
 
-Download `totp-codes-tray_<version>_all.deb` from [Releases](https://github.com/gitmibrahim/totp-codes-tray/releases/latest) (attached automatically on `v*` tags by `.github/workflows/release-apt.yml`), or build it locally on Linux / WSL:
+Download `totp-codes-tray_<version>_all.deb` from [Releases](https://github.com/gitmibrahim/totp-codes-tray/releases/latest) (attached automatically on `v*` tags by `.github/workflows/release.yml`), or build it locally on Linux / WSL:
 
 ```bash
 bash linux/build-deb.sh
-sudo apt install ./dist/totp-codes-tray_1.0.13_all.deb
+sudo apt install ./dist/totp-codes-tray_<version>_all.deb
 ```
 
 ### Option 3: Self-hosted APT repository (GitHub Pages)
@@ -110,6 +110,22 @@ On **X11**, the global shortcut (default **`Super + T`**) works out of the box. 
 
 ```bash
 totp-codes-tray --toggle
+```
+
+## Versioning & Releasing
+
+Windows and Linux share a single [SemVer](https://semver.org/) version tracked in [`VERSION`](VERSION) and documented in [`CHANGELOG.md`](CHANGELOG.md) ([Keep a Changelog](https://keepachangelog.com/) format, with platform prefixes where relevant).
+
+```bash
+# 1. Check that VERSION, TotpTray.cs, linux/totp_core.py, debian/changelog, and CHANGELOG.md match
+python3 scripts/version.py check
+
+# 2. Bump version across all files and promote [Unreleased] notes from CHANGELOG.md
+python3 scripts/version.py bump patch   # or: minor | major | set X.Y.Z
+
+# 3. Commit, tag, and push — CI verifies parity, builds Windows + Linux, and publishes one atomic Release
+git add -A && git commit -m "vX.Y.Z"
+git tag vX.Y.Z && git push origin master --tags
 ```
 
 ## Security & Privacy

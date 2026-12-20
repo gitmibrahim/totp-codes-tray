@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TOTP Codes Tray")]
 [assembly: AssemblyDescription("TOTP Codes Tray")]
 [assembly: AssemblyCompany("TOTP Codes Tray")]
-[assembly: AssemblyVersion("1.0.11.0")]
-[assembly: AssemblyFileVersion("1.0.11.0")]
+[assembly: AssemblyVersion("1.0.13.0")]
+[assembly: AssemblyFileVersion("1.0.13.0")]
 
 // ---------------------------------------------------------------- paths + settings
 
@@ -4795,6 +4795,7 @@ static class Updater
     public const string RepoOwner = "gitmibrahim";
     public const string RepoName = "totp-codes-tray";
     const string LatestReleaseApi = "https://api.github.com/repos/" + RepoOwner + "/" + RepoName + "/releases/latest";
+    const string ReleasesListApi = "https://api.github.com/repos/" + RepoOwner + "/" + RepoName + "/releases?per_page=30";
     const string MasterSourceUrl = "https://raw.githubusercontent.com/" + RepoOwner + "/" + RepoName + "/master/TotpTray.cs";
     const string MasterSetupUrl = "https://raw.githubusercontent.com/" + RepoOwner + "/" + RepoName + "/master/dist/TOTPCodesTraySetup.exe";
     const string UserAgent = "TOTP-Codes-Tray-Updater";
@@ -4881,19 +4882,27 @@ static class Updater
 
         // 1. Prefer official GitHub Releases
         int status = 0;
+        bool hasAnyRelease = false;
         try
         {
             string json = FetchText(LatestReleaseApi, out status);
+            hasAnyRelease = true;
             UpdateInfo rel = ParseReleaseJson(json);
-            if (rel != null && rel.RemoteVersion != null && rel.RemoteVersion > current &&
-                !string.IsNullOrEmpty(rel.DownloadUrl))
-                return rel;
-            return null;
+            if (rel != null && rel.RemoteVersion != null && !string.IsNullOrEmpty(rel.DownloadUrl))
+                return rel.RemoteVersion > current ? rel : null;
+
+            // Latest release may be platform-specific (e.g. Linux-only .deb with no .exe asset).
+            // Scan recent releases to find the newest non-draft, non-prerelease Windows build.
+            int listStatus = 0;
+            string listJson = FetchText(ReleasesListApi, out listStatus);
+            UpdateInfo best = ParseLatestWindowsReleaseFromList(listJson);
+            if (best != null && best.RemoteVersion != null && !string.IsNullOrEmpty(best.DownloadUrl))
+                return best.RemoteVersion > current ? best : null;
         }
         catch (WebException)
         {
             // Fall back to master branch when no release exists yet (404)
-            if (status != 404) throw;
+            if (status != 404 || hasAnyRelease) throw;
         }
 
         // 2. Fallback: check AssemblyVersion in master/TotpTray.cs + dist/TOTPCodesTraySetup.exe
@@ -4923,6 +4932,38 @@ static class Updater
         info.SourceLabel = "GitHub (master)";
         info.ReleaseNotes = "A newer build (" + info.Tag + ") is available on GitHub.";
         return info;
+    }
+
+    public static UpdateInfo ParseLatestWindowsReleaseFromList(string json)
+    {
+        if (string.IsNullOrEmpty(json)) return null;
+        int arrStart = json.IndexOf('[');
+        if (arrStart < 0) return null;
+        int arrEnd = FindMatchingBracket(json, arrStart, '[', ']');
+        if (arrEnd <= arrStart) return null;
+
+        UpdateInfo best = null;
+        int idx = arrStart + 1;
+        while (idx < arrEnd)
+        {
+            int objStart = json.IndexOf('{', idx);
+            if (objStart < 0 || objStart >= arrEnd) break;
+            int objEnd = FindMatchingBracket(json, objStart, '{', '}');
+            if (objEnd < 0 || objEnd > arrEnd) break;
+            string obj = json.Substring(objStart, objEnd - objStart + 1);
+            idx = objEnd + 1;
+
+            if (ExtractTopLevelBool(obj, "draft") || ExtractTopLevelBool(obj, "prerelease"))
+                continue;
+
+            UpdateInfo candidate = ParseReleaseJson(obj);
+            if (candidate == null || candidate.RemoteVersion == null || string.IsNullOrEmpty(candidate.DownloadUrl))
+                continue;
+
+            if (best == null || candidate.RemoteVersion > best.RemoteVersion)
+                best = candidate;
+        }
+        return best;
     }
 
     public static UpdateInfo ParseReleaseJson(string json)
@@ -5018,6 +5059,65 @@ static class Updater
             }
         }
         return -1;
+    }
+
+    static bool ExtractTopLevelBool(string json, string key)
+    {
+        if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return false;
+        int depth = 0;
+        bool inStr = false;
+        bool esc = false;
+        for (int i = 0; i < json.Length; i++)
+        {
+            char c = json[i];
+            if (inStr)
+            {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '{' || c == '[') { depth++; continue; }
+            if (c == '}' || c == ']') { depth--; continue; }
+            if (c == '"')
+            {
+                if (depth == 1)
+                {
+                    int endQ = i + 1;
+                    bool kEsc = false;
+                    while (endQ < json.Length)
+                    {
+                        char kc = json[endQ];
+                        if (kEsc) kEsc = false;
+                        else if (kc == '\\') kEsc = true;
+                        else if (kc == '"') break;
+                        endQ++;
+                    }
+                    if (endQ < json.Length)
+                    {
+                        string foundKey = json.Substring(i + 1, endQ - i - 1);
+                        i = endQ;
+                        if (foundKey == key)
+                        {
+                            int p = endQ + 1;
+                            while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
+                            if (p < json.Length && json[p] == ':')
+                            {
+                                p++;
+                                while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
+                                if (string.Compare(json, p, "true", 0, 4, StringComparison.Ordinal) == 0)
+                                    return true;
+                                if (string.Compare(json, p, "false", 0, 5, StringComparison.Ordinal) == 0)
+                                    return false;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                inStr = true;
+            }
+        }
+        return false;
     }
 
     static string ExtractJsonString(string json, string key)

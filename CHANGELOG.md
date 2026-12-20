@@ -1,0 +1,87 @@
+# Changelog
+
+All notable changes to **TOTP Codes Tray** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Windows and Linux share a single version number tracked in [`VERSION`](VERSION);
+platform-specific entries are prefixed with **Windows** or **Linux**.
+
+## [Unreleased]
+
+### Added
+- **All**: Unified single-source-of-truth versioning (`VERSION`, `CHANGELOG.md`, `scripts/version.py`) and cross-platform CI release workflow (`.github/workflows/release.yml`) that verifies version parity and publishes Windows and Linux artifacts together with `SHA256SUMS.txt`.
+
+### Fixed
+- **Windows**: Scan recent GitHub releases when `/releases/latest` lacks a `.exe` asset (e.g. Linux-only releases), skipping drafts and prereleases, so updates are no longer missed.
+
+## [1.0.13] - 2026-12-20
+
+### Added
+- **Linux**: Auto-restart running user tray instances during `.deb` package upgrade (`debian/postinst`).
+- **Linux**: Automated Launchpad PPA uploads (`noble` and `resolute`) with retry on transient FTP errors.
+
+## [1.0.12] - 2026-12-20
+
+### Fixed
+- **Linux**: Auto-register global shortcut via GNOME `gsettings` and XDG Desktop Portal.
+- **Linux**: Switch tray icon to StatusNotifierItem + dbusmenu with `ItemIsMenu=false` for proper activation.
+- **Linux**: Open popup on cold start when invoked with `--show` or `--toggle`.
+
+## [1.0.11] - 2026-12-20
+
+### Added
+- **Linux**: Initial GTK 3 tray app, `.deb` packaging, Ubuntu Launchpad PPA documentation, and GPL-3.0 `LICENSE`.
+
+### Changed
+- **Windows**: Horizontal countdown bar and sparkles above the seconds counter.
+
+## [1.0.10] - 2026-12-19
+
+### Changed
+- **Windows**: Bolder centered countdown timer and wrap-around Up/Down navigation.
+
+## [1.0.9] - 2026-12-19
+
+### Changed
+- **Windows**: Dedicated countdown line, focused **Download & Install** button, and sharper 2FA icon.
+
+## [1.0.8] - 2026-12-19
+
+### Changed
+- **Windows**: Seamless 3px edge countdown bar overlaid on full-width rows with footer timer.
+
+## [1.0.7] - 2026-12-19
+
+### Changed
+- **Windows**: Seamless borderless countdown rail with blue/red last-5s color.
+
+## [1.0.6] - 2026-12-19
+
+### Changed
+- **Windows**: Continuous hue shift and thinner smooth countdown bar with fireworks only.
+
+## [1.0.5] - 2026-12-19
+
+### Added
+- **Windows**: Left-side countdown rail with hue shift and firework sparkles.
+
+## [1.0.4] - 2026-12-19
+
+### Changed
+- **Windows**: Single pinned 30s countdown header and cleaner account rows.
+
+## [1.0.3] - 2026-12-19
+
+### Fixed
+- **Windows**: Reliably close tray popup when clicking outside.
+
+## [1.0.2] - 2026-12-19
+
+### Changed
+- **Windows**: Focus key input when empty and show **Update** button inside tray popup.
+
+## [1.0.1] - 2026-12-19
+
+### Added
+- **Windows**: QR scanner (screen, image, camera with anti-glare backdrop), export, `Win+T` global hotkey, `Enter` copy-and-close, auto-updater, and `README.md`.

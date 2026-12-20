@@ -64,8 +64,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Compile failed (see the errors above).' }
 Write-Host "Built $exe"
 
 if ($Installer) {
+    $versionFile = Join-Path $PSScriptRoot 'VERSION'
     $version = '1.0.0'
-    if ((Get-Content -Raw $src) -match 'AssemblyVersion\("([\d.]+)"\)') { $version = $Matches[1] }
+    if (Test-Path $versionFile) { $version = (Get-Content -Raw $versionFile).Trim() }
+    elseif ((Get-Content -Raw $src) -match 'AssemblyVersion\("([\d.]+)"\)') { $version = $Matches[1] }
 
     function Find-Iscc {
         $candidates = @(

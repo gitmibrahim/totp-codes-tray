@@ -1,9 +1,14 @@
-name: Release Linux .deb & APT Repository
+name: Build & Release (Windows + Linux)
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - master
   workflow_dispatch:
     inputs:
       ppa_series:
@@ -18,25 +23,94 @@ permissions:
   id-token: write
 
 concurrency:
-  group: release-apt-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-deb:
+  verify:
     runs-on: ubuntu-latest
     outputs:
-      deb_name: ${{ steps.meta.outputs.deb_name }}
-      version: ${{ steps.meta.outputs.version }}
+      version: ${{ steps.ver.outputs.version }}
     steps:
-      # Use native git clone because this repository uses SHA-256 object format
+      # Native git init/fetch because this repository uses SHA-256 object format
       # (actions/checkout@v4 initializes a SHA-1 repo and fails to fetch 64-char SHAs).
       - name: Checkout repository
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           rm -rf ./* ./.[!.]* 2>/dev/null || true
-          git clone --depth=1 --branch "${GITHUB_REF_NAME}" \
-            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Verify version parity across platforms
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            python3 scripts/version.py check --tag "${GITHUB_REF}"
+          else
+            python3 scripts/version.py check
+          fi
+          VERSION="$(python3 scripts/version.py show)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Syntax-check Python modules
+        run: python3 -m py_compile scripts/version.py linux/*.py
+
+  build-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows installer
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File build.ps1 -Installer
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/TOTPCodesTraySetup.exe
+
+  build-linux:
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      deb_name: ${{ steps.meta.outputs.deb_name }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
 
       - name: Build .deb package
         run: bash linux/build-deb.sh
@@ -58,20 +132,60 @@ jobs:
           name: linux-deb
           path: dist/totp-codes-tray_*_all.deb
 
-      # Option 1: Attach .deb to the GitHub Release (works with zero extra secrets)
-      - name: Attach .deb to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  # Publish a single atomic GitHub Release containing BOTH Windows and Linux assets,
+  # SHA-256 checksums, and release notes extracted from CHANGELOG.md.
+  release:
+    needs: [verify, build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Prepare checksums and release notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir -p out
+          cp release-assets/windows-installer/TOTPCodesTraySetup.exe out/
+          cp release-assets/linux-deb/totp-codes-tray_*_all.deb out/
+          (
+            cd out
+            sha256sum TOTPCodesTraySetup.exe totp-codes-tray_*_all.deb > SHA256SUMS.txt
+          )
+          cat out/SHA256SUMS.txt
+          python3 scripts/version.py notes "${VERSION}" > release-notes.md
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/totp-codes-tray_*_all.deb
+          name: "v${{ needs.verify.outputs.version }}"
+          body_path: release-notes.md
+          files: |
+            out/TOTPCodesTraySetup.exe
+            out/totp-codes-tray_*_all.deb
+            out/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Option 2: Publish a GPG-signed APT repository to GitHub Pages.
-  # Activates automatically once you set the APT_GPG_PRIVATE_KEY secret and
-  # enable Settings -> Pages -> Source: GitHub Actions.
+  # Publish a GPG-signed APT repository to GitHub Pages.
+  # Activates automatically once APT_GPG_PRIVATE_KEY is set and
+  # Settings -> Pages -> Source is set to GitHub Actions.
   publish-apt:
-    needs: build-deb
+    needs: [verify, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -178,10 +292,12 @@ jobs:
         id: deploy
         uses: actions/deploy-pages@v4
 
-  # Option 3: Upload GPG-signed source packages to Launchpad PPA (noble + resolute).
+  # Upload GPG-signed source packages to Launchpad PPA (noble + resolute).
   # Uses LAUNCHPAD_GPG_PRIVATE_KEY / LAUNCHPAD_GPG_PASSPHRASE secrets if set,
   # otherwise falls back to APT_GPG_PRIVATE_KEY / APT_GPG_PASSPHRASE.
   publish-ppa:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       LP_USER: muhammed-ibrahim
@@ -202,15 +318,16 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Native git clone for SHA-256 object format compatibility.
       - name: Checkout repository
         if: steps.check.outputs.enabled == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           rm -rf ./* ./.[!.]* 2>/dev/null || true
-          git clone --depth=1 --branch "${GITHUB_REF_NAME}" \
-            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
 
       - name: Install Debian packaging & upload tools
         if: steps.check.outputs.enabled == 'true'
@@ -238,7 +355,6 @@ jobs:
           fi
           echo "KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
 
-          # Create a gpg wrapper so debsign works non-interactively with or without a passphrase.
           WRAPPER="$RUNNER_TEMP/gpg-sign-wrapper.sh"
           if [ -n "$GPG_PASS" ]; then
             PASS_FILE="$RUNNER_TEMP/gpg-passphrase"
@@ -259,17 +375,17 @@ jobs:
 
       - name: Build, sign, and upload source packages to Launchpad PPA
         if: steps.check.outputs.enabled == 'true'
+        env:
+          APP_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           REPO_DIR="$(pwd)"
-          APP_VERSION="$(python3 -c "import re; s=open('linux/totp_core.py').read(); print(re.search(r'APP_VERSION\s*=\s*\"([\d.]+)\"', s).group(1))")"
           echo "Upstream version: $APP_VERSION"
 
           for SERIES in $PPA_SERIES; do
             SRC_VER="${APP_VERSION}-1~${SERIES}1"
             echo "=== Series: ${SERIES} (${SRC_VER}) ==="
 
-            # Skip if this exact version already exists on Launchpad (any status) to avoid duplicate rejections.
             EXISTS="$(python3 - "$LP_USER" "$PPA_NAME" "$PKG_NAME" "$SRC_VER" "$SERIES" <<'PY'
           import json, sys, urllib.parse, urllib.request
           lp_user, ppa, pkg, ver, series = sys.argv[1:6]
@@ -300,15 +416,12 @@ jobs:
               --exclude=__pycache__ --exclude='*.pyc' \
               -cf - . | tar -C "$SRC_DIR" -xf -
 
-            # Update top debian/changelog entry for target series.
             python3 - "$SRC_DIR/debian/changelog" "$PKG_NAME" "$APP_VERSION" "$SRC_VER" "$SERIES" <<'PY'
           import email.utils, re, sys
           path, pkg, upstream, src_ver, series = sys.argv[1:6]
           with open(path, "r", encoding="utf-8") as f:
               text = f.read()
 
-          # If the top entry already matches this upstream version, rewrite its header/footer
-          # and keep its bullets; otherwise prepend a minimal release entry.
           blocks = re.split(r"\n(?=\S+\s+\()", text.strip())
           now = email.utils.formatdate(localtime=False)
           top = blocks[0] if blocks else ""
