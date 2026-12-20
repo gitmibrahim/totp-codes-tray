@@ -51,7 +51,15 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Uninstall
 
 ## Linux Install & Usage
 
-### Option 1: Debian / Ubuntu `.deb` package
+### Option 1: Ubuntu PPA (Launchpad)
+
+```bash
+sudo add-apt-repository ppa:muhammed-ibrahim/totp-codes-tray
+sudo apt update
+sudo apt install totp-codes-tray
+```
+
+### Option 2: Debian / Ubuntu `.deb` package
 
 Download `totp-codes-tray_<version>_all.deb` from [Releases](https://github.com/gitmibrahim/totp-codes-tray/releases/latest) (attached automatically on `v*` tags by `.github/workflows/release-apt.yml`), or build it locally on Linux / WSL:
 
@@ -60,7 +68,7 @@ bash linux/build-deb.sh
 sudo apt install ./dist/totp-codes-tray_1.0.11_all.deb
 ```
 
-### Option 2: Self-hosted APT repository (GitHub Pages)
+### Option 3: Self-hosted APT repository (GitHub Pages)
 
 Once `APT_GPG_PRIVATE_KEY` (and optional `APT_GPG_PASSPHRASE`) are set in GitHub Actions secrets and **Settings → Pages → Source** is set to **GitHub Actions**, every `v*` tag publishes a GPG-signed APT repository:
 
@@ -71,7 +79,7 @@ sudo apt update
 sudo apt install totp-codes-tray
 ```
 
-### Option 3: User install script
+### Option 4: User install script
 
 Install the system GTK 3 / PyGObject packages (no `pip` packages needed):
 
