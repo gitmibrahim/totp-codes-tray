@@ -1,6 +1,8 @@
 # TOTP Codes Tray
 
-A lightweight, single-file Windows system tray app for 2FA (TOTP) codes. Built in pure C# 5 using the .NET Framework compiler that ships with Windows — **zero external dependencies**.
+A lightweight system tray app for 2FA (TOTP) codes on **Windows** and **Linux**:
+- **Windows**: single-file pure C# 5 app using the built-in .NET Framework compiler (`TotpTray.cs`) — **zero external dependencies**.
+- **Linux**: native Python 3 + GTK 3 app (`linux/`) using OS libraries — **zero pip dependencies**, supporting both X11 and Wayland.
 
 ## Features
 
@@ -21,9 +23,11 @@ A lightweight, single-file Windows system tray app for 2FA (TOTP) codes. Built i
 - **Export accounts** (45° arrow button in the popup footer or tray menu):
   - Export as a Google Authenticator migration link (`otpauth-migration://`) or standard `otpauth://totp/...` links (one per line).
   - Copy to clipboard or save to a text file.
-- **Local encrypted storage**: Secrets are encrypted with Windows **DPAPI** (`CurrentUser`) in `%APPDATA%\TOTP Codes Tray\accounts.dat`.
-- **Light / dark theme** (plus automatic taskbar-matched monochrome tray icon).
-- **Start with Windows** toggle in the tray menu.
+- **Local encrypted storage**:
+  - **Windows**: Secrets are encrypted with Windows **DPAPI** (`CurrentUser`) in `%APPDATA%\TOTP Codes Tray\accounts.dat`.
+  - **Linux**: Secrets are encrypted with authenticated HMAC-SHA256-CTR using a key stored in the Linux Secret Service keyring (`libsecret` / `secret-tool`), with a `0600` local keyfile fallback when no keyring daemon is running, in `~/.config/totp-codes-tray/accounts.dat`.
+- **Light / dark theme** (plus automatic taskbar/panel-matched monochrome tray icon).
+- **Start at login** toggle in the tray menu (**Start with Windows** / **Start at login**).
 - **Automatic updates** from GitHub Releases (checks in the background and via **Check for updates...** in the tray menu, with one-click download, silent upgrade, and automatic restart).
 
 ## Download & Install
@@ -45,8 +49,63 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Installer
 powershell -ExecutionPolicy Bypass -File build.ps1 -Uninstall
 ```
 
+## Linux Install & Usage
+
+### Option 1: Debian / Ubuntu `.deb` package
+
+Download `totp-codes-tray_<version>_all.deb` from [Releases](https://github.com/gitmibrahim/totp-codes-tray/releases/latest) (attached automatically on `v*` tags by `.github/workflows/release-apt.yml`), or build it locally on Linux / WSL:
+
+```bash
+bash linux/build-deb.sh
+sudo apt install ./dist/totp-codes-tray_1.0.11_all.deb
+```
+
+### Option 2: Self-hosted APT repository (GitHub Pages)
+
+Once `APT_GPG_PRIVATE_KEY` (and optional `APT_GPG_PASSPHRASE`) are set in GitHub Actions secrets and **Settings → Pages → Source** is set to **GitHub Actions**, every `v*` tag publishes a GPG-signed APT repository:
+
+```bash
+curl -fsSL https://gitmibrahim.github.io/totp-codes-tray/pubkey.gpg | sudo tee /etc/apt/keyrings/totp-codes-tray.gpg >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/totp-codes-tray.gpg] https://gitmibrahim.github.io/totp-codes-tray stable main" | sudo tee /etc/apt/sources.list.d/totp-codes-tray.list
+sudo apt update
+sudo apt install totp-codes-tray
+```
+
+### Option 3: User install script
+
+Install the system GTK 3 / PyGObject packages (no `pip` packages needed):
+
+```bash
+# Ubuntu / Debian
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 gir1.2-secret-1
+
+# Fedora
+sudo dnf install python3-gobject gtk3 libayatana-appindicator-gtk3 libsecret
+
+# Arch Linux
+sudo pacman -S python-gobject gtk3 libayatana-appindicator libsecret
+```
+
+Optional helpers for faster camera/screen QR scanning: `zbar-tools` (`zbarimg`), `gstreamer1.0-plugins-good` + `gir1.2-gstreamer-1.0` or `ffmpeg`, and `grim` (Wayland) / `scrot` or `gnome-screenshot` (X11).
+
+Then install for your user (adds desktop entry, icons, `~/.local/bin/totp-codes-tray`, and enables autostart):
+
+```bash
+chmod +x linux/install.sh
+./linux/install.sh
+
+# Uninstall (keeps encrypted accounts in ~/.config/totp-codes-tray)
+./linux/install.sh --uninstall
+```
+
+On **X11**, the global shortcut (default **`Super + T`**) works out of the box. On **Wayland**, bind your preferred shortcut in your desktop settings to:
+
+```bash
+totp-codes-tray --toggle
+```
+
 ## Security & Privacy
 
-- All TOTP secrets are encrypted at rest with Windows DPAPI tied to your Windows user account.
+- All TOTP secrets are encrypted at rest tied to your user account (Windows DPAPI on Windows; Linux Secret Service keyring with `0600` keyfile fallback on Linux).
 - No telemetry or cloud sync. The only network request the app makes is checking GitHub for updates.
 - Exported `otpauth://` and `otpauth-migration://` links contain unencrypted secrets — store or delete them carefully.
