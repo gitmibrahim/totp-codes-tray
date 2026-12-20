@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      ppa_series:
+        description: "Ubuntu series to upload to Launchpad PPA (space-separated)"
+        required: false
+        default: "noble resolute"
+        type: string
 
 permissions:
   contents: write
@@ -171,3 +177,173 @@ jobs:
         if: steps.check.outputs.enabled == 'true'
         id: deploy
         uses: actions/deploy-pages@v4
+
+  # Option 3: Upload GPG-signed source packages to Launchpad PPA (noble + resolute).
+  # Uses LAUNCHPAD_GPG_PRIVATE_KEY / LAUNCHPAD_GPG_PASSPHRASE secrets if set,
+  # otherwise falls back to APT_GPG_PRIVATE_KEY / APT_GPG_PASSPHRASE.
+  publish-ppa:
+    runs-on: ubuntu-latest
+    env:
+      LP_USER: muhammed-ibrahim
+      PPA_NAME: totp-codes-tray
+      PKG_NAME: totp-codes-tray
+      PPA_SERIES: ${{ inputs.ppa_series || 'noble resolute' }}
+    steps:
+      - name: Check Launchpad GPG key configuration
+        id: check
+        env:
+          LAUNCHPAD_GPG_PRIVATE_KEY: ${{ secrets.LAUNCHPAD_GPG_PRIVATE_KEY }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "${LAUNCHPAD_GPG_PRIVATE_KEY:-}" ] && [ -z "${APT_GPG_PRIVATE_KEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Neither LAUNCHPAD_GPG_PRIVATE_KEY nor APT_GPG_PRIVATE_KEY is set; skipping Launchpad PPA upload."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Native git clone for SHA-256 object format compatibility.
+      - name: Checkout repository
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Install Debian packaging & upload tools
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debhelper dpkg-dev devscripts dput gnupg python3
+
+      - name: Import GPG signing key
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          LAUNCHPAD_GPG_PRIVATE_KEY: ${{ secrets.LAUNCHPAD_GPG_PRIVATE_KEY }}
+          LAUNCHPAD_GPG_PASSPHRASE: ${{ secrets.LAUNCHPAD_GPG_PASSPHRASE }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          GPG_KEY="${LAUNCHPAD_GPG_PRIVATE_KEY:-${APT_GPG_PRIVATE_KEY:-}}"
+          GPG_PASS="${LAUNCHPAD_GPG_PASSPHRASE:-${APT_GPG_PASSPHRASE:-}}"
+          printf '%s\n' "$GPG_KEY" | gpg --batch --import
+          KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          if [ -z "$KEY_ID" ]; then
+            echo "::error::Failed to read secret key fingerprint from imported GPG key."
+            exit 1
+          fi
+          echo "KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
+
+          # Create a gpg wrapper so debsign works non-interactively with or without a passphrase.
+          WRAPPER="$RUNNER_TEMP/gpg-sign-wrapper.sh"
+          if [ -n "$GPG_PASS" ]; then
+            PASS_FILE="$RUNNER_TEMP/gpg-passphrase"
+            printf '%s' "$GPG_PASS" > "$PASS_FILE"
+            chmod 600 "$PASS_FILE"
+            cat > "$WRAPPER" <<EOF
+          #!/usr/bin/env bash
+          exec gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" "\$@"
+          EOF
+          else
+            cat > "$WRAPPER" <<'EOF'
+          #!/usr/bin/env bash
+          exec gpg --batch --yes --pinentry-mode loopback "$@"
+          EOF
+          fi
+          chmod 700 "$WRAPPER"
+          echo "GPG_WRAPPER=$WRAPPER" >> "$GITHUB_ENV"
+
+      - name: Build, sign, and upload source packages to Launchpad PPA
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          REPO_DIR="$(pwd)"
+          APP_VERSION="$(python3 -c "import re; s=open('linux/totp_core.py').read(); print(re.search(r'APP_VERSION\s*=\s*\"([\d.]+)\"', s).group(1))")"
+          echo "Upstream version: $APP_VERSION"
+
+          for SERIES in $PPA_SERIES; do
+            SRC_VER="${APP_VERSION}-1~${SERIES}1"
+            echo "=== Series: ${SERIES} (${SRC_VER}) ==="
+
+            # Skip if this exact version already exists on Launchpad (any status) to avoid duplicate rejections.
+            EXISTS="$(python3 - "$LP_USER" "$PPA_NAME" "$PKG_NAME" "$SRC_VER" "$SERIES" <<'PY'
+          import json, sys, urllib.parse, urllib.request
+          lp_user, ppa, pkg, ver, series = sys.argv[1:6]
+          params = urllib.parse.urlencode({
+              "ws.op": "getPublishedSources",
+              "source_name": pkg,
+              "version": ver,
+              "distro_series": f"https://api.launchpad.net/1.0/ubuntu/{series}",
+          })
+          url = f"https://api.launchpad.net/1.0/~{lp_user}/+archive/ubuntu/{ppa}?{params}"
+          with urllib.request.urlopen(url, timeout=20) as resp:
+              data = json.load(resp)
+          print(data.get("total_size", 0))
+          PY
+          )"
+            if [ "${EXISTS:-0}" -gt 0 ]; then
+              echo "Skipping ${PKG_NAME} ${SRC_VER} in ${SERIES}: already exists on Launchpad."
+              continue
+            fi
+
+            WORK="$RUNNER_TEMP/lp-build-${SERIES}"
+            SRC_DIR="${WORK}/${PKG_NAME}-${APP_VERSION}"
+            rm -rf "$WORK"
+            mkdir -p "$SRC_DIR"
+
+            tar -C "$REPO_DIR" \
+              --exclude=.git --exclude=.github --exclude=build --exclude=dist \
+              --exclude=__pycache__ --exclude='*.pyc' \
+              -cf - . | tar -C "$SRC_DIR" -xf -
+
+            # Update top debian/changelog entry for target series.
+            python3 - "$SRC_DIR/debian/changelog" "$PKG_NAME" "$APP_VERSION" "$SRC_VER" "$SERIES" <<'PY'
+          import email.utils, re, sys
+          path, pkg, upstream, src_ver, series = sys.argv[1:6]
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          # If the top entry already matches this upstream version, rewrite its header/footer
+          # and keep its bullets; otherwise prepend a minimal release entry.
+          blocks = re.split(r"\n(?=\S+\s+\()", text.strip())
+          now = email.utils.formatdate(localtime=False)
+          top = blocks[0] if blocks else ""
+          m_hdr = re.match(r"^(\S+)\s+\(([^)]+)\)\s+[^;]+;\s*urgency=.*", top)
+          if m_hdr and m_hdr.group(2).startswith(upstream + "-"):
+              lines = top.splitlines()
+              lines[0] = f"{pkg} ({src_ver}) {series}; urgency=medium"
+              if lines and lines[-1].startswith(" -- "):
+                  lines[-1] = re.sub(r"  .*$", f"  {now}", lines[-1])
+              blocks[0] = "\n".join(lines)
+          else:
+              entry = (
+                  f"{pkg} ({src_ver}) {series}; urgency=medium\n\n"
+                  f"  * Release {upstream} for {series}.\n\n"
+                  f" -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  {now}"
+              )
+              blocks.insert(0, entry)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write("\n\n".join(blocks) + "\n")
+          PY
+
+            echo "Changelog top:"
+            head -n 10 "$SRC_DIR/debian/changelog"
+
+            (
+              cd "$SRC_DIR"
+              dpkg-buildpackage -S -us -uc -d
+            )
+
+            CHANGES="${WORK}/${PKG_NAME}_${SRC_VER}_source.changes"
+            debsign -k"$KEY_ID" -p"$GPG_WRAPPER" "$CHANGES"
+            dput "ppa:${LP_USER}/${PPA_NAME}" "$CHANGES"
+          done
+
+      - name: Clean up GPG passphrase file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gpg-passphrase" "$RUNNER_TEMP/gpg-sign-wrapper.sh"
