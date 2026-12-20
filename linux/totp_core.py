@@ -33,7 +33,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 APP_NAME = "TOTP Codes Tray"
 APP_ID = "totp-codes-tray"
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.12"
 REPO_OWNER = "gitmibrahim"
 REPO_NAME = "totp-codes-tray"
 
@@ -1125,6 +1125,37 @@ class ShortcutSpec:
         if len(self.key) == 1 and self.key.isalpha():
             return self.key.lower()
         return self.key
+
+    def gtk_accel(self) -> str:
+        if not self.is_valid:
+            return ""
+        parts = []
+        if self.super_key:
+            parts.append("<Super>")
+        if self.ctrl:
+            parts.append("<Control>")
+        if self.alt:
+            parts.append("<Alt>")
+        if self.shift:
+            parts.append("<Shift>")
+        key = self.key.lower() if len(self.key) == 1 and self.key.isalpha() else self.key
+        return "".join(parts) + key
+
+    def xdg_trigger(self) -> str:
+        if not self.is_valid:
+            return ""
+        parts = []
+        if self.super_key:
+            parts.append("LOGO")
+        if self.ctrl:
+            parts.append("CTRL")
+        if self.alt:
+            parts.append("ALT")
+        if self.shift:
+            parts.append("SHIFT")
+        key = self.key.lower() if len(self.key) == 1 and self.key.isalpha() else self.key
+        parts.append(key)
+        return "+".join(parts)
 
     def to_string(self) -> str:
         if not self.is_valid:

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import ctypes.util
 import os
@@ -21,9 +22,9 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
-from totp_core import Paths, ShortcutSpec
+from totp_core import APP_ID, APP_NAME, Paths, ShortcutSpec
 
 
 # ---------------------------------------------------------------- environment
@@ -40,6 +41,17 @@ def is_wayland() -> bool:
 
 def has_x11_display() -> bool:
     return bool(os.environ.get("DISPLAY"))
+
+
+def is_gnome() -> bool:
+    """True on GNOME / Ubuntu / Unity / Budgie / Pop!_OS / Zorin sessions."""
+    desk = " ".join(
+        (
+            os.environ.get("XDG_CURRENT_DESKTOP", ""),
+            os.environ.get("DESKTOP_SESSION", ""),
+        )
+    ).lower()
+    return any(tok in desk for tok in ("gnome", "ubuntu", "unity", "budgie", "pop", "zorin"))
 
 
 def panel_is_light() -> bool:
@@ -267,12 +279,13 @@ def _load_x11():
         ctypes.c_int,
         ctypes.c_ulong,
     ]
-    lib.XSetErrorHandler.argtypes = [_XErrorHandler]
+    lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
     lib.XSetErrorHandler.restype = ctypes.c_void_p
     return lib
 
 
 _x11 = _load_x11()
+_x_err_cb_ptr = ctypes.cast(_x_err_cb, ctypes.c_void_p)
 
 
 class X11Focus:
@@ -300,19 +313,350 @@ class X11Focus:
         dpy = _x11.XOpenDisplay(None)
         if not dpy:
             return
+        prev = _x11.XSetErrorHandler(_x_err_cb_ptr)
         try:
-            _x11.XSetErrorHandler(_x_err_cb)
             _x11.XSetInputFocus(dpy, ctypes.c_ulong(win_id), _X_REVERT_TO_PARENT, 0)
-            _x11.XFlush(dpy)
+            _x11.XSync(dpy, 0)
         finally:
+            _x11.XSetErrorHandler(prev)
             _x11.XCloseDisplay(dpy)
 
 
-class HotKeyManager:
-    """Global hotkey listener using X11 XGrabKey (no root / no pip deps).
+# ---------------------------------------------------------------- GNOME & Portal global shortcuts
 
-    On Wayland sessions global key grabbing is restricted by the compositor, so
-    mode reports 'wayland' and users can bind `totp-codes-tray --toggle`.
+
+class GnomeShortcutHelper:
+    """Registers a custom global shortcut via GNOME gsettings (Wayland & X11)."""
+
+    MEDIA_KEYS_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+    CUSTOM_BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+    SLOT_PATH = f"{CUSTOM_BASE}/{APP_ID}/"
+    CUSTOM_SCHEMA = f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{SLOT_PATH}"
+
+    @classmethod
+    def _run_gsettings(cls, args: List[str]) -> Optional[subprocess.CompletedProcess]:
+        if not shutil.which("gsettings"):
+            return None
+        try:
+            return subprocess.run(
+                ["gsettings"] + args,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+        except Exception:
+            return None
+
+    @classmethod
+    def _get_paths(cls) -> Optional[List[str]]:
+        p = cls._run_gsettings(["get", cls.MEDIA_KEYS_SCHEMA, "custom-keybindings"])
+        if p is None or p.returncode != 0:
+            return None
+        raw = p.stdout.strip()
+        if not raw or raw == "@as []":
+            return []
+        try:
+            val = ast.literal_eval(raw)
+        except Exception:
+            return None
+        if not isinstance(val, (list, tuple)):
+            return None
+        return [str(x) for x in val]
+
+    @staticmethod
+    def _format_list(items: List[str]) -> str:
+        if not items:
+            return "[]"
+        return "[" + ", ".join("'" + s.replace("'", "\\'") + "'" for s in items) + "]"
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return is_gnome() and cls._get_paths() is not None
+
+    @classmethod
+    def register(cls, spec: ShortcutSpec) -> bool:
+        if not spec or not spec.is_valid:
+            return cls.unregister()
+        paths = cls._get_paths()
+        if paths is None:
+            return False
+        accel = spec.gtk_accel()
+        if not accel:
+            return False
+        cmd = f"{Paths.app_exec_command()} --toggle"
+
+        if cls.SLOT_PATH not in paths:
+            paths.append(cls.SLOT_PATH)
+            p = cls._run_gsettings(
+                ["set", cls.MEDIA_KEYS_SCHEMA, "custom-keybindings", cls._format_list(paths)]
+            )
+            if p is None or p.returncode != 0:
+                return False
+
+        for key, value in (("name", APP_NAME), ("command", cmd), ("binding", accel)):
+            p = cls._run_gsettings(["set", cls.CUSTOM_SCHEMA, key, value])
+            if p is None or p.returncode != 0:
+                return False
+        return True
+
+    @classmethod
+    def unregister(cls) -> bool:
+        paths = cls._get_paths()
+        if paths is None:
+            return False
+        if cls.SLOT_PATH in paths:
+            new_paths = [x for x in paths if x != cls.SLOT_PATH]
+            cls._run_gsettings(
+                [
+                    "set",
+                    cls.MEDIA_KEYS_SCHEMA,
+                    "custom-keybindings",
+                    cls._format_list(new_paths),
+                ]
+            )
+        for key in ("name", "command", "binding"):
+            cls._run_gsettings(["reset", cls.CUSTOM_SCHEMA, key])
+        return True
+
+
+class PortalGlobalShortcuts:
+    """XDG Desktop Portal GlobalShortcuts client over Gio D-Bus (Wayland)."""
+
+    BUS_NAME = "org.freedesktop.portal.Desktop"
+    OBJECT_PATH = "/org/freedesktop/portal/desktop"
+    IFACE = "org.freedesktop.portal.GlobalShortcuts"
+    REQ_IFACE = "org.freedesktop.portal.Request"
+    SES_IFACE = "org.freedesktop.portal.Session"
+    SHORTCUT_ID = "toggle-popup"
+
+    def __init__(self, on_hotkey: Callable[[], None]):
+        self._on_hotkey = on_hotkey
+        self._bus = None
+        self._session_handle: Optional[str] = None
+        self._subs: List[int] = []
+        self._counter = 0
+        self._active = False
+        self._spec: Optional[ShortcutSpec] = None
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def _next_token(self, prefix: str) -> str:
+        self._counter += 1
+        return f"totp_{prefix}_{os.getpid()}_{self._counter}"
+
+    def _ensure_bus(self):
+        if self._bus is not None:
+            return self._bus
+        try:
+            from gi.repository import Gio
+
+            self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            return self._bus
+        except Exception:
+            return None
+
+    def is_available(self) -> bool:
+        bus = self._ensure_bus()
+        if bus is None:
+            return False
+        try:
+            from gi.repository import Gio, GLib
+
+            res = bus.call_sync(
+                self.BUS_NAME,
+                self.OBJECT_PATH,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", (self.IFACE, "version")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            ver = res.unpack()[0]
+            return int(ver) >= 1
+        except Exception:
+            return False
+
+    def apply(self, spec: ShortcutSpec) -> bool:
+        self.dispose()
+        if not spec or not spec.is_valid:
+            return False
+        if not self.is_available():
+            return False
+        self._spec = spec
+        try:
+            from gi.repository import Gio, GLib
+
+            bus = self._bus
+            sender = bus.get_unique_name().replace(".", "_").lstrip(":")
+            handle_token = self._next_token("req")
+            session_token = self._next_token("ses")
+            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{handle_token}"
+
+            sub_id = bus.signal_subscribe(
+                self.BUS_NAME,
+                self.REQ_IFACE,
+                "Response",
+                req_path,
+                None,
+                Gio.DBusSignalFlags.NO_MATCH_RULE,
+                self._on_create_session_response,
+            )
+            self._subs.append(sub_id)
+            bus.call(
+                self.BUS_NAME,
+                self.OBJECT_PATH,
+                self.IFACE,
+                "CreateSession",
+                GLib.Variant(
+                    "(a{sv})",
+                    (
+                        {
+                            "handle_token": GLib.Variant("s", handle_token),
+                            "session_handle_token": GLib.Variant("s", session_token),
+                        },
+                    ),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+                None,
+            )
+            return True
+        except Exception:
+            self.dispose()
+            return False
+
+    def _on_create_session_response(
+        self, _conn, _sender, _obj_path, _iface, _signal, params
+    ) -> None:
+        try:
+            from gi.repository import Gio, GLib
+
+            code, results = params.unpack()
+            if code != 0 or not self._spec:
+                return
+            self._session_handle = results.get("session_handle")
+            if not self._session_handle:
+                return
+
+            bus = self._bus
+            sender = bus.get_unique_name().replace(".", "_").lstrip(":")
+            handle_token = self._next_token("bind")
+            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{handle_token}"
+
+            self._subs.append(
+                bus.signal_subscribe(
+                    self.BUS_NAME,
+                    self.REQ_IFACE,
+                    "Response",
+                    req_path,
+                    None,
+                    Gio.DBusSignalFlags.NO_MATCH_RULE,
+                    self._on_bind_response,
+                )
+            )
+            self._subs.append(
+                bus.signal_subscribe(
+                    self.BUS_NAME,
+                    self.IFACE,
+                    "Activated",
+                    self._session_handle,
+                    None,
+                    Gio.DBusSignalFlags.NO_MATCH_RULE,
+                    self._on_activated,
+                )
+            )
+
+            shortcuts = [
+                (
+                    self.SHORTCUT_ID,
+                    {
+                        "description": GLib.Variant("s", f"Toggle {APP_NAME}"),
+                        "preferred_trigger": GLib.Variant("s", self._spec.xdg_trigger()),
+                    },
+                )
+            ]
+            bus.call(
+                self.BUS_NAME,
+                self.OBJECT_PATH,
+                self.IFACE,
+                "BindShortcuts",
+                GLib.Variant(
+                    "(oa(sa{sv})sa{sv})",
+                    (
+                        self._session_handle,
+                        shortcuts,
+                        "",
+                        {"handle_token": GLib.Variant("s", handle_token)},
+                    ),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+
+    def _on_bind_response(
+        self, _conn, _sender, _obj_path, _iface, _signal, params
+    ) -> None:
+        try:
+            code, _results = params.unpack()
+            self._active = code == 0
+        except Exception:
+            self._active = False
+
+    def _on_activated(
+        self, _conn, _sender, _obj_path, _iface, _signal, params
+    ) -> None:
+        try:
+            _session_handle, shortcut_id, _ts, _opts = params.unpack()
+            if shortcut_id == self.SHORTCUT_ID:
+                self._on_hotkey()
+        except Exception:
+            pass
+
+    def dispose(self) -> None:
+        self._active = False
+        if self._bus is not None:
+            for sub_id in self._subs:
+                try:
+                    self._bus.signal_unsubscribe(sub_id)
+                except Exception:
+                    pass
+            self._subs.clear()
+            if self._session_handle:
+                try:
+                    from gi.repository import Gio
+
+                    self._bus.call(
+                        self.BUS_NAME,
+                        self._session_handle,
+                        self.SES_IFACE,
+                        "Close",
+                        None,
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        None,
+                        None,
+                    )
+                except Exception:
+                    pass
+                self._session_handle = None
+
+
+class HotKeyManager:
+    """Global hotkey manager across GNOME (Wayland & X11), Portal Wayland, and X11.
+
+    Modes: 'gnome', 'portal', 'x11', 'wayland', 'conflict', 'unavailable', 'disabled'.
     """
 
     def __init__(self, on_hotkey: Callable[[], None]):
@@ -324,7 +668,8 @@ class HotKeyManager:
         self._pending_spec: Optional[ShortcutSpec] = None
         self._wake_r, self._wake_w = os.pipe()
         self._thread: Optional[threading.Thread] = None
-        self.mode: str = "disabled"  # "x11", "wayland", "unavailable", "disabled"
+        self._portal = PortalGlobalShortcuts(on_hotkey)
+        self.mode: str = "disabled"
 
     @property
     def current(self) -> ShortcutSpec:
@@ -342,19 +687,41 @@ class HotKeyManager:
         except OSError:
             pass
 
-    def apply(self, spec: ShortcutSpec) -> str:
-        self._current = spec if spec is not None else ShortcutSpec()
-        if not self._current.is_valid:
-            self.mode = "disabled"
+    def _clear_x11_grab(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
             with self._lock:
                 self._pending_spec = ShortcutSpec()
             self._wake()
+
+    def apply(self, spec: ShortcutSpec) -> str:
+        prev_mode = self.mode
+        self._current = spec if spec is not None else ShortcutSpec()
+        if not self._current.is_valid:
+            self._portal.dispose()
+            self._clear_x11_grab()
+            if prev_mode == "gnome" or GnomeShortcutHelper.is_available():
+                GnomeShortcutHelper.unregister()
+            self.mode = "disabled"
             return self.mode
 
+        # On GNOME (both Wayland & X11), register a custom keybinding via gsettings
+        # pointing to `<app> --toggle` so Super+T works immediately out of the box.
+        if GnomeShortcutHelper.is_available():
+            self._portal.dispose()
+            self._clear_x11_grab()
+            if GnomeShortcutHelper.register(self._current):
+                self.mode = "gnome"
+                return self.mode
+
         if is_wayland():
+            self._clear_x11_grab()
+            if self._portal.apply(self._current):
+                self.mode = "portal"
+                return self.mode
             self.mode = "wayland"
             return self.mode
 
+        self._portal.dispose()
         if _x11 is None:
             self.mode = "unavailable"
             return self.mode
@@ -376,16 +743,19 @@ class HotKeyManager:
         if not dpy:
             self.mode = "unavailable"
             return
-        _x11.XSetErrorHandler(_x_err_cb)
         root = _x11.XDefaultRootWindow(dpy)
         xfd = _x11.XConnectionNumber(dpy)
         grabbed: List[Tuple[int, int]] = []
 
         def ungrab_all() -> None:
-            for kc, mod in grabbed:
-                _x11.XUngrabKey(dpy, kc, mod, root)
-            grabbed.clear()
-            _x11.XSync(dpy, 0)
+            prev = _x11.XSetErrorHandler(_x_err_cb_ptr)
+            try:
+                for kc, mod in grabbed:
+                    _x11.XUngrabKey(dpy, kc, mod, root)
+                grabbed.clear()
+                _x11.XSync(dpy, 0)
+            finally:
+                _x11.XSetErrorHandler(prev)
 
         def grab_spec(spec: ShortcutSpec) -> None:
             global _last_x11_error
@@ -414,14 +784,18 @@ class HotKeyManager:
 
             _last_x11_error = False
             ok = False
-            for extra in (0, _MOD2_MASK, _LOCK_MASK, _MOD2_MASK | _LOCK_MASK):
-                mod = base_mod | extra
-                _x11.XGrabKey(
-                    dpy, kc, mod, root, 0, _X_GRAB_MODE_ASYNC, _X_GRAB_MODE_ASYNC
-                )
-                grabbed.append((kc, mod))
-                ok = True
-            _x11.XSync(dpy, 0)
+            prev = _x11.XSetErrorHandler(_x_err_cb_ptr)
+            try:
+                for extra in (0, _MOD2_MASK, _LOCK_MASK, _MOD2_MASK | _LOCK_MASK):
+                    mod = base_mod | extra
+                    _x11.XGrabKey(
+                        dpy, kc, mod, root, 0, _X_GRAB_MODE_ASYNC, _X_GRAB_MODE_ASYNC
+                    )
+                    grabbed.append((kc, mod))
+                    ok = True
+                _x11.XSync(dpy, 0)
+            finally:
+                _x11.XSetErrorHandler(prev)
             if _last_x11_error:
                 ungrab_all()
                 self.mode = "conflict"
@@ -460,6 +834,7 @@ class HotKeyManager:
             _x11.XCloseDisplay(dpy)
 
     def dispose(self) -> None:
+        self._portal.dispose()
         self._stop.set()
         self._wake()
         if self._thread and self._thread.is_alive():
@@ -469,6 +844,538 @@ class HotKeyManager:
                 os.close(fd)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------- StatusNotifierItem tray (Gio D-Bus)
+
+_SNI_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="i" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <method name="ContextMenu">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="Activate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="SecondaryActivate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="Scroll">
+      <arg name="delta" type="i" direction="in"/>
+      <arg name="orientation" type="s" direction="in"/>
+    </method>
+    <method name="ProvideXdgActivationToken">
+      <arg name="token" type="s" direction="in"/>
+    </method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus">
+      <arg name="status" type="s"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+_DBUSMENU_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+    <method name="GetLayout">
+      <arg name="parentId" type="i" direction="in"/>
+      <arg name="recursionDepth" type="i" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="revision" type="u" direction="out"/>
+      <arg name="layout" type="(ia{sv}av)" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="properties" type="a(ia{sv})" direction="out"/>
+    </method>
+    <method name="GetProperty">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="Event">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="eventId" type="s" direction="in"/>
+      <arg name="data" type="v" direction="in"/>
+      <arg name="timestamp" type="u" direction="in"/>
+    </method>
+    <method name="EventGroup">
+      <arg name="events" type="a(isvu)" direction="in"/>
+      <arg name="idErrors" type="ai" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="needUpdate" type="b" direction="out"/>
+    </method>
+    <method name="AboutToShowGroup">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="updatesNeeded" type="ai" direction="out"/>
+      <arg name="idErrors" type="ai" direction="out"/>
+    </method>
+    <signal name="ItemsPropertiesUpdated">
+      <arg name="updatedProps" type="a(ia{sv})"/>
+      <arg name="removedProps" type="a(ias)"/>
+    </signal>
+    <signal name="LayoutUpdated">
+      <arg name="revision" type="u"/>
+      <arg name="parent" type="i"/>
+    </signal>
+    <signal name="ItemActivationRequested">
+      <arg name="id" type="i"/>
+      <arg name="timestamp" type="u"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+def _rgba_to_argb_bytes(rgba: bytes) -> bytes:
+    """Convert tightly packed RGBA bytes to big-endian ARGB32 bytes for SNI IconPixmap."""
+    out = bytearray(len(rgba))
+    out[0::4] = rgba[3::4]
+    out[1::4] = rgba[0::4]
+    out[2::4] = rgba[1::4]
+    out[3::4] = rgba[2::4]
+    return bytes(out)
+
+
+@dataclass
+class TrayMenuItem:
+    item_id: int
+    label: str = ""
+    is_separator: bool = False
+    is_check: bool = False
+    checked: bool = False
+    enabled: bool = True
+    visible: bool = True
+    on_activate: Optional[Callable[[bool], None]] = None
+
+
+class StatusNotifierTray:
+    """Pure-Gio org.kde.StatusNotifierItem + com.canonical.dbusmenu implementation.
+
+    Sets ItemIsMenu=False and implements Activate/SecondaryActivate so panels
+    that honor the SNI spec open the popup directly on left-click while keeping
+    the full right-click context menu.
+    """
+
+    ITEM_PATH = "/StatusNotifierItem"
+    MENU_PATH = "/MenuBar"
+    WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+    WATCHER_PATH = "/StatusNotifierWatcher"
+    WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+
+    def __init__(
+        self,
+        app_id: str,
+        title: str,
+        icon_name: str,
+        icon_theme_path: str,
+        icon_rgba: bytes,
+        icon_size: int,
+        menu_items: List[TrayMenuItem],
+        on_activate: Callable[[], None],
+        on_context_menu: Optional[Callable[[int, int], None]] = None,
+    ):
+        self._app_id = app_id
+        self._title = title
+        self._tooltip = title
+        self._icon_name = icon_name
+        self._icon_theme_path = icon_theme_path
+        self._icon_size = icon_size
+        self._icon_argb = _rgba_to_argb_bytes(icon_rgba)
+        self._menu_items = menu_items
+        self._items_by_id: Dict[int, TrayMenuItem] = {i.item_id: i for i in menu_items}
+        self._on_activate = on_activate
+        self._on_context_menu = on_context_menu
+        self._revision = 1
+        self._bus = None
+        self._bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self._own_id = 0
+        self._watch_id = 0
+        self._sni_reg_id = 0
+        self._menu_reg_id = 0
+        self.last_activation_token: str = ""
+
+    def start(self) -> bool:
+        try:
+            from gi.repository import Gio, GLib
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            has_watcher = bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", (self.WATCHER_NAME,)),
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            ).unpack()[0]
+            if not has_watcher:
+                return False
+
+            self._bus = bus
+            sni_info = Gio.DBusNodeInfo.new_for_xml(_SNI_XML).interfaces[0]
+            menu_info = Gio.DBusNodeInfo.new_for_xml(_DBUSMENU_XML).interfaces[0]
+
+            self._sni_reg_id = bus.register_object(
+                self.ITEM_PATH,
+                sni_info,
+                self._sni_method_call,
+                self._sni_get_property,
+                None,
+            )
+            self._menu_reg_id = bus.register_object(
+                self.MENU_PATH,
+                menu_info,
+                self._menu_method_call,
+                self._menu_get_property,
+                None,
+            )
+
+            self._own_id = Gio.bus_own_name_on_connection(
+                bus,
+                self._bus_name,
+                Gio.BusNameOwnerFlags.NONE,
+                lambda _c, _n: self._register_with_watcher(),
+                None,
+            )
+            self._watch_id = Gio.bus_watch_name_on_connection(
+                bus,
+                self.WATCHER_NAME,
+                Gio.BusNameWatcherFlags.NONE,
+                lambda _c, _n, _o: self._register_with_watcher(),
+                None,
+            )
+            return True
+        except Exception:
+            self.dispose()
+            return False
+
+    def _register_with_watcher(self) -> None:
+        if self._bus is None:
+            return
+        try:
+            from gi.repository import Gio, GLib
+
+            self._bus.call(
+                self.WATCHER_NAME,
+                self.WATCHER_PATH,
+                self.WATCHER_IFACE,
+                "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (self._bus_name,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+
+    def _emit_sni(self, signal_name: str, params=None) -> None:
+        if self._bus is None:
+            return
+        try:
+            self._bus.emit_signal(
+                None,
+                self.ITEM_PATH,
+                "org.kde.StatusNotifierItem",
+                signal_name,
+                params,
+            )
+        except Exception:
+            pass
+
+    def set_tooltip(self, text: str) -> None:
+        self._tooltip = text
+        self._emit_sni("NewToolTip", None)
+
+    def update_item(
+        self,
+        item_id: int,
+        *,
+        label: Optional[str] = None,
+        checked: Optional[bool] = None,
+        enabled: Optional[bool] = None,
+        visible: Optional[bool] = None,
+    ) -> None:
+        item = self._items_by_id.get(item_id)
+        if item is None:
+            return
+        changed = False
+        if label is not None and item.label != label:
+            item.label = label
+            changed = True
+        if checked is not None and item.checked != checked:
+            item.checked = checked
+            changed = True
+        if enabled is not None and item.enabled != enabled:
+            item.enabled = enabled
+            changed = True
+        if visible is not None and item.visible != visible:
+            item.visible = visible
+            changed = True
+        if not changed or self._bus is None:
+            return
+        try:
+            from gi.repository import GLib
+
+            self._revision += 1
+            props = self._item_props(item, [])
+            self._bus.emit_signal(
+                None,
+                self.MENU_PATH,
+                "com.canonical.dbusmenu",
+                "ItemsPropertiesUpdated",
+                GLib.Variant("(a(ia{sv})a(ias))", ([(item.item_id, props)], [])),
+            )
+            self._bus.emit_signal(
+                None,
+                self.MENU_PATH,
+                "com.canonical.dbusmenu",
+                "LayoutUpdated",
+                GLib.Variant("(ui)", (self._revision, 0)),
+            )
+        except Exception:
+            pass
+
+    def _sni_get_property(self, _conn, _sender, _path, _iface, prop_name):
+        from gi.repository import GLib
+
+        if prop_name == "Category":
+            return GLib.Variant("s", "ApplicationStatus")
+        if prop_name == "Id":
+            return GLib.Variant("s", self._app_id)
+        if prop_name == "Title":
+            return GLib.Variant("s", self._title)
+        if prop_name == "Status":
+            return GLib.Variant("s", "Active")
+        if prop_name == "WindowId":
+            return GLib.Variant("i", 0)
+        if prop_name == "IconThemePath":
+            return GLib.Variant("s", self._icon_theme_path)
+        if prop_name == "Menu":
+            return GLib.Variant("o", self.MENU_PATH)
+        if prop_name == "ItemIsMenu":
+            return GLib.Variant("b", False)
+        if prop_name == "IconName":
+            return GLib.Variant("s", self._icon_name)
+        if prop_name == "IconPixmap":
+            return GLib.Variant(
+                "a(iiay)", [(self._icon_size, self._icon_size, self._icon_argb)]
+            )
+        if prop_name in ("OverlayIconName", "AttentionIconName", "AttentionMovieName"):
+            return GLib.Variant("s", "")
+        if prop_name in ("OverlayIconPixmap", "AttentionIconPixmap"):
+            return GLib.Variant("a(iiay)", [])
+        if prop_name == "ToolTip":
+            return GLib.Variant("(sa(iiay)ss)", ("", [], self._tooltip, ""))
+        return None
+
+    def _sni_method_call(
+        self, _conn, _sender, _path, _iface, method_name, parameters, invocation
+    ) -> None:
+        try:
+            from gi.repository import GLib
+
+            if method_name in ("Activate", "SecondaryActivate"):
+                GLib.idle_add(lambda: (self._on_activate(), False)[1])
+            elif method_name == "ContextMenu":
+                x, y = parameters.unpack()
+                if self._on_context_menu is not None:
+                    GLib.idle_add(lambda: (self._on_context_menu(x, y), False)[1])
+            elif method_name == "ProvideXdgActivationToken":
+                (token,) = parameters.unpack()
+                self.last_activation_token = str(token or "")
+            invocation.return_value(None)
+        except Exception as exc:
+            invocation.return_dbus_error(
+                "org.kde.StatusNotifierItem.Error", str(exc)
+            )
+
+    def _item_props(self, item: TrayMenuItem, prop_names: List[str]):
+        from gi.repository import GLib
+
+        if item.is_separator:
+            props = {
+                "type": GLib.Variant("s", "separator"),
+                "visible": GLib.Variant("b", item.visible),
+            }
+        else:
+            props = {
+                "label": GLib.Variant("s", item.label),
+                "enabled": GLib.Variant("b", item.enabled),
+                "visible": GLib.Variant("b", item.visible),
+            }
+            if item.is_check:
+                props["toggle-type"] = GLib.Variant("s", "checkmark")
+                props["toggle-state"] = GLib.Variant("i", 1 if item.checked else 0)
+        if prop_names:
+            return {k: v for k, v in props.items() if k in prop_names}
+        return props
+
+    def _menu_get_property(self, _conn, _sender, _path, _iface, prop_name):
+        from gi.repository import GLib
+
+        if prop_name == "Version":
+            return GLib.Variant("u", 3)
+        if prop_name == "TextDirection":
+            return GLib.Variant("s", "ltr")
+        if prop_name == "Status":
+            return GLib.Variant("s", "normal")
+        if prop_name == "IconThemePath":
+            return GLib.Variant("as", [])
+        return None
+
+    def _menu_method_call(
+        self, _conn, _sender, _path, _iface, method_name, parameters, invocation
+    ) -> None:
+        try:
+            from gi.repository import GLib
+
+            if method_name == "GetLayout":
+                parent_id, depth, prop_names = parameters.unpack()
+                if parent_id == 0:
+                    root_props = {"children-display": GLib.Variant("s", "submenu")}
+                    if prop_names:
+                        root_props = {
+                            k: v for k, v in root_props.items() if k in prop_names
+                        }
+                    children = []
+                    if depth != 0:
+                        for item in self._menu_items:
+                            children.append(
+                                GLib.Variant(
+                                    "(ia{sv}av)",
+                                    (item.item_id, self._item_props(item, prop_names), []),
+                                )
+                            )
+                    layout = (0, root_props, children)
+                else:
+                    item = self._items_by_id.get(parent_id)
+                    if item is None:
+                        layout = (parent_id, {}, [])
+                    else:
+                        layout = (parent_id, self._item_props(item, prop_names), [])
+                invocation.return_value(
+                    GLib.Variant("(u(ia{sv}av))", (self._revision, layout))
+                )
+            elif method_name == "GetGroupProperties":
+                ids, prop_names = parameters.unpack()
+                result = []
+                wanted = set(ids) if ids else None
+                if wanted is None or 0 in wanted:
+                    rp = {"children-display": GLib.Variant("s", "submenu")}
+                    if prop_names:
+                        rp = {k: v for k, v in rp.items() if k in prop_names}
+                    result.append((0, rp))
+                for item in self._menu_items:
+                    if wanted is None or item.item_id in wanted:
+                        result.append((item.item_id, self._item_props(item, prop_names)))
+                invocation.return_value(GLib.Variant("(a(ia{sv}))", (result,)))
+            elif method_name == "GetProperty":
+                item_id, name = parameters.unpack()
+                if item_id == 0 and name == "children-display":
+                    val = GLib.Variant("s", "submenu")
+                else:
+                    item = self._items_by_id.get(item_id)
+                    props = self._item_props(item, [name]) if item else {}
+                    val = props.get(name)
+                    if val is None:
+                        val = GLib.Variant("s", "")
+                invocation.return_value(GLib.Variant("(v)", (val,)))
+            elif method_name == "Event":
+                item_id, event_id, _data, _ts = parameters.unpack()
+                self._dispatch_menu_event(item_id, event_id)
+                invocation.return_value(None)
+            elif method_name == "EventGroup":
+                events = parameters.unpack()[0]
+                for item_id, event_id, _data, _ts in events:
+                    self._dispatch_menu_event(item_id, event_id)
+                invocation.return_value(GLib.Variant("(ai)", ([],)))
+            elif method_name == "AboutToShow":
+                invocation.return_value(GLib.Variant("(b)", (False,)))
+            elif method_name == "AboutToShowGroup":
+                invocation.return_value(GLib.Variant("(aiai)", ([], [])))
+            else:
+                invocation.return_value(None)
+        except Exception as exc:
+            invocation.return_dbus_error("com.canonical.dbusmenu.Error", str(exc))
+
+    def _dispatch_menu_event(self, item_id: int, event_id: str) -> None:
+        if event_id != "clicked":
+            return
+        item = self._items_by_id.get(item_id)
+        if item is None or item.is_separator or not item.enabled:
+            return
+        if item.is_check:
+            new_state = not item.checked
+            self.update_item(item_id, checked=new_state)
+        else:
+            new_state = False
+        if item.on_activate is not None:
+            from gi.repository import GLib
+
+            cb = item.on_activate
+            GLib.idle_add(lambda: (cb(new_state), False)[1])
+
+    def dispose(self) -> None:
+        from gi.repository import Gio
+
+        if self._watch_id:
+            try:
+                Gio.bus_unwatch_name(self._watch_id)
+            except Exception:
+                pass
+            self._watch_id = 0
+        if self._own_id:
+            try:
+                Gio.bus_unown_name(self._own_id)
+            except Exception:
+                pass
+            self._own_id = 0
+        if self._bus is not None:
+            for reg_id in (self._sni_reg_id, self._menu_reg_id):
+                if reg_id:
+                    try:
+                        self._bus.unregister_object(reg_id)
+                    except Exception:
+                        pass
+            self._sni_reg_id = 0
+            self._menu_reg_id = 0
+            self._bus = None
 
 
 # ---------------------------------------------------------------- screen capture

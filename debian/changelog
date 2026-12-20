@@ -1,3 +1,11 @@
+totp-codes-tray (1.0.12-1~noble1) noble; urgency=medium
+
+  * Auto-register global shortcut via GNOME gsettings and XDG Desktop Portal.
+  * Switch tray icon to StatusNotifierItem + dbusmenu with ItemIsMenu=false.
+  * Open popup on cold start when invoked with --show or --toggle.
+
+ -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 17:06:00 +0200
+
 totp-codes-tray (1.0.11-1~noble1) noble; urgency=medium
 
   * Initial Ubuntu PPA release.

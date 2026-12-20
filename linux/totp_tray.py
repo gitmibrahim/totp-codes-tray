@@ -53,8 +53,9 @@ from totp_core import (
 )
 
 # Handle non-GUI CLI flags before importing GTK so --write-icons / --autostart work headless
-def _handle_cli_early(argv: List[str]) -> Optional[str]:
+def _handle_cli_early(argv: List[str]) -> Tuple[Optional[str], bool]:
     import_dir: Optional[str] = None
+    open_on_start = False
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -72,16 +73,18 @@ def _handle_cli_early(argv: List[str]) -> Optional[str]:
 
             if send_instance_command("SHOW"):
                 sys.exit(0)
+            open_on_start = True
         elif arg == "--toggle":
             from platform_linux import send_instance_command
 
             if send_instance_command("TOGGLE"):
                 sys.exit(0)
+            open_on_start = True
         i += 1
-    return import_dir
+    return import_dir, open_on_start
 
 
-_IMPORT_DIR = _handle_cli_early(sys.argv[1:])
+_IMPORT_DIR, _OPEN_ON_START = _handle_cli_early(sys.argv[1:])
 
 try:
     import gi
@@ -119,6 +122,8 @@ from platform_linux import (
     CameraDevice,
     HotKeyManager,
     SingleInstanceServer,
+    StatusNotifierTray,
+    TrayMenuItem,
     X11Focus,
     capture_screen_to_pixbuf,
     is_wayland,
@@ -1916,7 +1921,7 @@ class ExportDialog(Gtk.Dialog):
 
 
 class ShortcutDialog(Gtk.Dialog):
-    def __init__(self, current: ShortcutSpec):
+    def __init__(self, current: ShortcutSpec, mode: str = ""):
         super().__init__(title="Open Shortcut")
         self.result_spec = ShortcutSpec(
             super_key=current.super_key,
@@ -1925,6 +1930,7 @@ class ShortcutDialog(Gtk.Dialog):
             shift=current.shift,
             key=current.key,
         )
+        self._mode = mode
         self._capturing = False
 
         self.set_resizable(False)
@@ -1941,9 +1947,24 @@ class ShortcutDialog(Gtk.Dialog):
         area.set_margin_start(16)
         area.set_margin_end(16)
 
-        if is_wayland():
+        if mode == "gnome":
             msg = (
-                "On Wayland, bind this command in your desktop's Keyboard Shortcuts:\n"
+                "Registered automatically in GNOME Keyboard Shortcuts.\n"
+                "Click the box and press a new shortcut (e.g. Super+T, Ctrl+Alt+2):"
+            )
+        elif mode == "portal":
+            msg = (
+                "Registered via desktop Global Shortcuts portal.\n"
+                "Click the box and press a new shortcut (e.g. Super+T, Ctrl+Alt+2):"
+            )
+        elif mode == "conflict":
+            msg = (
+                "That shortcut is already in use by another app or desktop shortcut.\n"
+                "Click the box and pick a different combination:"
+            )
+        elif is_wayland():
+            msg = (
+                "On this Wayland desktop, bind this command in Keyboard Shortcuts:\n"
                 f"  {APP_ID} --toggle"
             )
         else:
@@ -2250,7 +2271,17 @@ class UpdateDialog(Gtk.Dialog):
 
 
 class TrayApp:
-    def __init__(self, import_dir: Optional[str], ipc: SingleInstanceServer):
+    _MENU_SHORTCUT_ID = 4
+    _MENU_DARK_ID = 5
+    _MENU_AUTO_ID = 6
+    _MENU_UPDATE_ID = 7
+
+    def __init__(
+        self,
+        import_dir: Optional[str],
+        ipc: SingleInstanceServer,
+        open_on_start: bool = False,
+    ):
         self.ipc = ipc
         Settings.load()
         first_run = not Settings.exists
@@ -2269,11 +2300,15 @@ class TrayApp:
 
         self.available_update: Optional[UpdateInfo] = None
         self._checking_update = False
+        self._syncing_menu = False
         self._active_import: Optional[ImportDialog] = None
         self._active_export: Optional[ExportDialog] = None
         self._active_shortcut: Optional[ShortcutDialog] = None
         self._active_update: Optional[UpdateDialog] = None
         self._light_panel = panel_is_light()
+        self._sni: Optional[StatusNotifierTray] = None
+        self._indicator = None
+        self._status_icon = None
 
         self.popup = PopupWindow(
             self.accounts,
@@ -2291,19 +2326,92 @@ class TrayApp:
         self._setup_tray()
         self._update_shortcut_labels()
 
+        if open_on_start:
+            GLib.idle_add(lambda: (self.popup.show_popup(), False)[1])
+
         # Check for updates 15s after startup, then every 12h
         GLib.timeout_add_seconds(15, self._periodic_update_check)
 
-    def _ensure_tray_icon_file(self) -> Tuple[str, str]:
+    def _ensure_tray_icon_file(self) -> Tuple[str, str, bytes]:
         os.makedirs(self._tray_icon_dir, exist_ok=True)
         name = "totp-tray-dark-glyph" if self._light_panel else "totp-tray-light-glyph"
         path = os.path.join(self._tray_icon_dir, name + ".png")
-        write_png(path, render_tray_rgba(24, light_panel=self._light_panel), 24)
-        return self._tray_icon_dir, name
+        rgba = render_tray_rgba(24, light_panel=self._light_panel)
+        write_png(path, rgba, 24)
+        return self._tray_icon_dir, name, rgba
+
+    def _build_sni_menu_items(self) -> List[TrayMenuItem]:
+        return [
+            TrayMenuItem(
+                1,
+                label="Open codes",
+                on_activate=lambda _c: self.popup.show_popup(),
+            ),
+            TrayMenuItem(
+                2,
+                label="Import accounts (URL / QR)...",
+                on_activate=lambda _c: self.open_import_dialog(),
+            ),
+            TrayMenuItem(
+                3,
+                label="Export accounts...",
+                on_activate=lambda _c: self.open_export_dialog(),
+            ),
+            TrayMenuItem(
+                self._MENU_SHORTCUT_ID,
+                label="Shortcut...",
+                on_activate=lambda _c: self.open_shortcut_dialog(),
+            ),
+            TrayMenuItem(
+                self._MENU_DARK_ID,
+                label="Dark theme",
+                is_check=True,
+                checked=Settings.dark,
+                on_activate=self._on_sni_toggle_dark,
+            ),
+            TrayMenuItem(
+                self._MENU_AUTO_ID,
+                label="Start at login",
+                is_check=True,
+                checked=Startup.is_on(),
+                on_activate=self._on_sni_toggle_auto,
+            ),
+            TrayMenuItem(
+                self._MENU_UPDATE_ID,
+                label="Check for updates...",
+                on_activate=lambda _c: self._on_update_menu(None),
+            ),
+            TrayMenuItem(8, is_separator=True),
+            TrayMenuItem(
+                9,
+                label="Exit",
+                on_activate=lambda _c: self.exit_app(),
+            ),
+        ]
 
     def _setup_tray(self) -> None:
+        icon_dir, icon_name, icon_rgba = self._ensure_tray_icon_file()
+        # Prefer direct StatusNotifierItem (ItemIsMenu=False + Activate) so clicking
+        # the tray icon opens the popup directly on compliant panels while preserving
+        # the full right-click dbusmenu context menu.
+        sni = StatusNotifierTray(
+            app_id=APP_ID,
+            title=APP_NAME,
+            icon_name=icon_name,
+            icon_theme_path=icon_dir,
+            icon_rgba=icon_rgba,
+            icon_size=24,
+            menu_items=self._build_sni_menu_items(),
+            on_activate=self._on_tray_activate,
+            on_context_menu=self._on_sni_context_menu,
+        )
+        if sni.start():
+            self._sni = sni
+            self._indicator = None
+            self._status_icon = None
+            return
+
         if AppIndicator3 is not None:
-            icon_dir, icon_name = self._ensure_tray_icon_file()
             ind = AppIndicator3.Indicator.new(
                 APP_ID,
                 icon_name,
@@ -2329,11 +2437,17 @@ class TrayApp:
             si.set_visible(True)
             self._status_icon = si
 
-    def _on_status_icon_activate(self, _si) -> None:
+    def _on_tray_activate(self) -> None:
         if self.popup.get_visible():
-            self.popup.hide_popup(False)
+            self.popup.hide_popup(True)
         elif (time.monotonic() - self.popup.last_hide_time) > 0.3:
             self.popup.show_popup()
+
+    def _on_sni_context_menu(self, _x: int, _y: int) -> None:
+        self.menu.popup_at_pointer(None)
+
+    def _on_status_icon_activate(self, _si) -> None:
+        self._on_tray_activate()
 
     def _on_status_icon_popup(self, si, button: int, activate_time: int) -> None:
         self.menu.popup(
@@ -2376,7 +2490,7 @@ class TrayApp:
 
         self.item_auto = Gtk.CheckMenuItem(label="Start at login")
         self.item_auto.set_active(Startup.is_on())
-        self.item_auto.connect("toggled", lambda c: Startup.set(c.get_active()))
+        self.item_auto.connect("toggled", self._on_toggle_auto)
         m.append(self.item_auto)
 
         self.item_update = Gtk.MenuItem(label="Check for updates...")
@@ -2392,10 +2506,41 @@ class TrayApp:
         m.show_all()
         return m
 
-    def _on_toggle_dark(self, item: Gtk.CheckMenuItem) -> None:
-        Settings.dark = item.get_active()
+    def _apply_dark(self, dark: bool) -> None:
+        Settings.dark = dark
         Settings.save()
         self.popup.apply_theme()
+        if self._sni is not None:
+            self._sni.update_item(self._MENU_DARK_ID, checked=dark)
+
+    def _on_toggle_dark(self, item: Gtk.CheckMenuItem) -> None:
+        if self._syncing_menu:
+            return
+        self._apply_dark(item.get_active())
+
+    def _on_sni_toggle_dark(self, checked: bool) -> None:
+        self._syncing_menu = True
+        try:
+            self.item_dark.set_active(checked)
+        finally:
+            self._syncing_menu = False
+        self._apply_dark(checked)
+
+    def _on_toggle_auto(self, item: Gtk.CheckMenuItem) -> None:
+        if self._syncing_menu:
+            return
+        on = item.get_active()
+        Startup.set(on)
+        if self._sni is not None:
+            self._sni.update_item(self._MENU_AUTO_ID, checked=on)
+
+    def _on_sni_toggle_auto(self, checked: bool) -> None:
+        self._syncing_menu = True
+        try:
+            self.item_auto.set_active(checked)
+        finally:
+            self._syncing_menu = False
+        Startup.set(checked)
 
     def _on_update_menu(self, _item) -> None:
         if self.available_update is not None:
@@ -2405,17 +2550,26 @@ class TrayApp:
 
     def _update_shortcut_labels(self) -> None:
         sc = self.hotkey.current.to_string() if self.hotkey.current.is_valid else "Disabled"
-        self.item_shortcut.set_label(f"Shortcut ({sc})...")
+        label = f"Shortcut ({sc})..."
+        self.item_shortcut.set_label(label)
         tip = f"{APP_NAME} ({sc})" if self.hotkey.current.is_valid else APP_NAME
+        if self._sni is not None:
+            self._sni.update_item(self._MENU_SHORTCUT_ID, label=label)
+            self._sni.set_tooltip(tip)
         if self._status_icon is not None:
             self._status_icon.set_tooltip_text(tip)
+
+    def _set_update_label(self, label: str) -> None:
+        self.item_update.set_label(label)
+        if self._sni is not None:
+            self._sni.update_item(self._MENU_UPDATE_ID, label=label)
 
     def _update_menu_label(self) -> None:
         if self.available_update is not None:
             ver = Updater.format_version(self.available_update.remote_version)
-            self.item_update.set_label(f"Install update ({ver})...")
+            self._set_update_label(f"Install update ({ver})...")
         else:
-            self.item_update.set_label("Check for updates...")
+            self._set_update_label("Check for updates...")
 
     def _periodic_update_check(self) -> bool:
         self.check_for_updates_async(manual=False)
@@ -2427,7 +2581,7 @@ class TrayApp:
             return
         self._checking_update = True
         if manual:
-            self.item_update.set_label("Checking for updates...")
+            self._set_update_label("Checking for updates...")
 
         def worker() -> None:
             info = None
@@ -2498,7 +2652,7 @@ class TrayApp:
             return
         self.hotkey.pause()
         try:
-            dlg = ShortcutDialog(self.hotkey.current)
+            dlg = ShortcutDialog(self.hotkey.current, mode=self.hotkey.mode)
             self._active_shortcut = dlg
             res = dlg.run()
             spec = dlg.result_spec
@@ -2523,6 +2677,9 @@ class TrayApp:
         self._active_update = None
 
     def exit_app(self) -> None:
+        if self._sni is not None:
+            self._sni.dispose()
+            self._sni = None
         self.hotkey.dispose()
         self.ipc.close()
         Gtk.main_quit()
@@ -2542,7 +2699,7 @@ def main() -> None:
         send_instance_command("SHOW")
         return
 
-    app = TrayApp(_IMPORT_DIR, ipc)
+    app = TrayApp(_IMPORT_DIR, ipc, open_on_start=_OPEN_ON_START)
     app_ref.append(app)
 
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (app.exit_app(), False)[1])
