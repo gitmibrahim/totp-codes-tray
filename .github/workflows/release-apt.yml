@@ -341,7 +341,16 @@ jobs:
 
             CHANGES="${WORK}/${PKG_NAME}_${SRC_VER}_source.changes"
             debsign -k"$KEY_ID" -p"$GPG_WRAPPER" "$CHANGES"
-            dput "ppa:${LP_USER}/${PPA_NAME}" "$CHANGES"
+            for ATTEMPT in 1 2 3; do
+              if dput -u "ppa:${LP_USER}/${PPA_NAME}" "$CHANGES"; then
+                break
+              fi
+              if [ "$ATTEMPT" -eq 3 ]; then
+                exit 1
+              fi
+              echo "dput failed (attempt ${ATTEMPT}/3); retrying in 15s..."
+              sleep 15
+            done
           done
 
       - name: Clean up GPG passphrase file
