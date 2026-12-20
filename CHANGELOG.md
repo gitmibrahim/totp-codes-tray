@@ -9,6 +9,8 @@ platform-specific entries are prefixed with **Windows** or **Linux**.
 
 ## [Unreleased]
 
+## [1.0.14] - 2026-12-20
+
 ### Added
 - **All**: Unified single-source-of-truth versioning (`VERSION`, `CHANGELOG.md`, `scripts/version.py`) and cross-platform CI release workflow (`.github/workflows/release.yml`) that verifies version parity and publishes Windows and Linux artifacts together with `SHA256SUMS.txt`.
 
