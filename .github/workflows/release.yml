@@ -31,6 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      date: ${{ steps.ver.outputs.date }}
+      auto_bump: ${{ steps.ver.outputs.auto_bump }}
+      should_release: ${{ steps.ver.outputs.should_release }}
     steps:
       # Native git init/fetch because this repository uses SHA-256 object format
       # (actions/checkout@v4 initializes a SHA-1 repo and fails to fetch 64-char SHAs).
@@ -41,19 +44,67 @@ jobs:
           rm -rf ./* ./.[!.]* 2>/dev/null || true
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "${GITHUB_REF}"
+          git fetch --depth=50 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
+          git fetch --tags --force origin || true
 
-      - name: Verify version parity across platforms
+      - name: Verify version parity and compute release plan
         id: ver
+        env:
+          ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
+          DATE="$(date -u +%Y-%m-%d)"
+          AUTO_BUMP="false"
+          SHOULD_RELEASE="false"
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             python3 scripts/version.py check --tag "${GITHUB_REF}"
+            VERSION="$(python3 scripts/version.py show)"
+            SHOULD_RELEASE="true"
+            python3 scripts/version.py notes "${VERSION}" > release-notes.md
           else
             python3 scripts/version.py check
+            VERSION="$(python3 scripts/version.py show)"
+
+            if [[ "${EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/master" ]]; then
+              HEAD_MSG="$(git log -1 --pretty=%B)"
+              HEAD_SUBJ="$(git log -1 --pretty=%s)"
+              if [[ "${ACTOR}" == "github-actions[bot]" || "${HEAD_SUBJ}" == chore\(release\):* || "${HEAD_MSG}" == *"[skip release]"* ]]; then
+                echo "Skipping auto-release for commit: ${HEAD_SUBJ}"
+              else
+                LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+                RANGE=""
+                if [[ -n "${LAST_TAG}" ]]; then
+                  RANGE="${LAST_TAG}..HEAD"
+                fi
+                BUMP="$(python3 scripts/version.py detect-bump "${RANGE}")"
+                NEXT_VERSION="$(python3 scripts/version.py next "${BUMP}")"
+                echo "Auto-release plan: ${VERSION} -> ${NEXT_VERSION} (${BUMP}, range=${RANGE:-HEAD})"
+                python3 scripts/version.py unreleased-or-commits "${RANGE}" > release-notes.md
+                VERSION="${NEXT_VERSION}"
+                AUTO_BUMP="true"
+                SHOULD_RELEASE="true"
+              fi
+            fi
           fi
-          VERSION="$(python3 scripts/version.py show)"
+
+          if [[ ! -f release-notes.md ]]; then
+            touch release-notes.md
+          fi
+
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "auto_bump=${AUTO_BUMP}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release metadata artifact
+        if: steps.ver.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta
+          path: release-notes.md
 
       - name: Syntax-check Python modules
         run: python3 -m py_compile scripts/version.py linux/*.py
@@ -72,6 +123,28 @@ jobs:
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git fetch --depth=1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
+
+      - name: Download release metadata
+        if: needs.verify.outputs.auto_bump == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: release-meta
+
+      - name: Stamp target version for auto-release build
+        if: needs.verify.outputs.auto_bump == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          DATE: ${{ needs.verify.outputs.date }}
+        run: |
+          $py = (Get-Command python -ErrorAction SilentlyContinue)
+          if ($py) {
+            & $py.Source scripts/version.py set $env:VERSION --notes-file release-meta/release-notes.md --date $env:DATE
+          } else {
+            py -3 scripts/version.py set $env:VERSION --notes-file release-meta/release-notes.md --date $env:DATE
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Ensure Inno Setup is installed
         shell: pwsh
@@ -112,6 +185,23 @@ jobs:
           git fetch --depth=1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
 
+      - name: Download release metadata
+        if: needs.verify.outputs.auto_bump == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: release-meta
+
+      - name: Stamp target version for auto-release build
+        if: needs.verify.outputs.auto_bump == 'true'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          DATE: ${{ needs.verify.outputs.date }}
+        run: |
+          python3 scripts/version.py set "${VERSION}" \
+            --notes-file release-meta/release-notes.md \
+            --date "${DATE}"
+
       - name: Build .deb package
         run: bash linux/build-deb.sh
 
@@ -132,11 +222,12 @@ jobs:
           name: linux-deb
           path: dist/totp-codes-tray_*_all.deb
 
-  # Publish a single atomic GitHub Release containing BOTH Windows and Linux assets,
-  # SHA-256 checksums, and release notes extracted from CHANGELOG.md.
+  # Only runs after BOTH Windows and Linux builds pass.
+  # On auto-release (push to master), commits the bumped version files and pushes
+  # the tag atomically, then creates the GitHub Release with both artifacts + checksums.
   release:
     needs: [verify, build-windows, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.verify.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -154,10 +245,26 @@ jobs:
         with:
           path: release-assets
 
-      - name: Prepare checksums and release notes
+      - name: Commit bumped version and push tag
+        if: needs.verify.outputs.auto_bump == 'true'
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          DATE: ${{ needs.verify.outputs.date }}
         run: |
+          set -euo pipefail
+          python3 scripts/version.py set "${VERSION}" \
+            --notes-file release-assets/release-meta/release-notes.md \
+            --date "${DATE}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add VERSION TotpTray.cs linux/totp_core.py debian/changelog CHANGELOG.md
+          git commit -m "chore(release): v${VERSION} [skip ci]"
+          git tag "v${VERSION}"
+          git push --atomic origin HEAD:master "refs/tags/v${VERSION}"
+
+      - name: Prepare checksums
+        run: |
+          set -euo pipefail
           mkdir -p out
           cp release-assets/windows-installer/TOTPCodesTraySetup.exe out/
           cp release-assets/linux-deb/totp-codes-tray_*_all.deb out/
@@ -166,13 +273,13 @@ jobs:
             sha256sum TOTPCodesTraySetup.exe totp-codes-tray_*_all.deb > SHA256SUMS.txt
           )
           cat out/SHA256SUMS.txt
-          python3 scripts/version.py notes "${VERSION}" > release-notes.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: "v${{ needs.verify.outputs.version }}"
           name: "v${{ needs.verify.outputs.version }}"
-          body_path: release-notes.md
+          body_path: release-assets/release-meta/release-notes.md
           files: |
             out/TOTPCodesTraySetup.exe
             out/totp-codes-tray_*_all.deb
@@ -184,8 +291,8 @@ jobs:
   # Activates automatically once APT_GPG_PRIVATE_KEY is set and
   # Settings -> Pages -> Source is set to GitHub Actions.
   publish-apt:
-    needs: [verify, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [verify, build-linux, release]
+    if: always() && needs.verify.result == 'success' && needs.build-linux.result == 'success' && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -296,8 +403,8 @@ jobs:
   # Uses LAUNCHPAD_GPG_PRIVATE_KEY / LAUNCHPAD_GPG_PASSPHRASE secrets if set,
   # otherwise falls back to APT_GPG_PRIVATE_KEY / APT_GPG_PASSPHRASE.
   publish-ppa:
-    needs: verify
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [verify, release]
+    if: always() && needs.verify.result == 'success' && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     env:
       LP_USER: muhammed-ibrahim
@@ -318,15 +425,22 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout repository
+      - name: Checkout released tag
         if: steps.check.outputs.enabled == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_RESULT: ${{ needs.release.result }}
         run: |
           rm -rf ./* ./.[!.]* 2>/dev/null || true
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "${GITHUB_REF}"
+          if [ "${RELEASE_RESULT}" = "success" ]; then
+            TARGET_REF="refs/tags/v${APP_VERSION}"
+          else
+            TARGET_REF="${GITHUB_REF}"
+          fi
+          git fetch --depth=1 origin "${TARGET_REF}"
           git checkout --detach FETCH_HEAD
 
       - name: Install Debian packaging & upload tools

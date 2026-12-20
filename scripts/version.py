@@ -6,9 +6,15 @@ Uses only the Python standard library.
 Commands:
     check [--tag vX.Y.Z]       Verify all platform files match VERSION (and optional git tag)
     show                       Print current version from VERSION
-    set X.Y.Z                  Sync VERSION, TotpTray.cs, linux/totp_core.py, debian/changelog, CHANGELOG.md
-    bump {patch|minor|major}   Increment SemVer and run `set`
+    next {patch|minor|major}   Print the next SemVer without modifying files
+    detect-bump [RANGE]        Inspect git commits and print major|minor|patch
+    set X.Y.Z [--notes-file F] [--date D]
+                               Sync VERSION, TotpTray.cs, linux/totp_core.py, debian/changelog, CHANGELOG.md
+    bump {patch|minor|major} [--notes-file F] [--date D]
+                               Increment SemVer and run `set`
     notes [X.Y.Z]              Print the Markdown release notes section from CHANGELOG.md
+    unreleased-or-commits [RANGE]
+                               Print [Unreleased] notes if non-empty, else format git commits as Markdown
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ import datetime
 import email.utils
 import pathlib
 import re
+import subprocess
 import sys
 from typing import List, Optional, Tuple
 
@@ -168,7 +175,7 @@ def update_linux_source(ver: str) -> None:
     LINUX_CORE.write_text(new_text, encoding="utf-8")
 
 
-def promote_changelog_md(ver: str, today: str) -> str:
+def promote_changelog_md(ver: str, today: str, fallback_notes: Optional[str] = None) -> str:
     """Promote ## [Unreleased] content to ## [ver] - YYYY-MM-DD and return bullets."""
     text = CHANGELOG_MD.read_text(encoding="utf-8")
     if extract_changelog_section(ver) is not None:
@@ -184,7 +191,7 @@ def promote_changelog_md(ver: str, today: str) -> str:
 
     body = m.group(2).strip()
     if not body:
-        body = f"### Changed\n- Release {ver}."
+        body = (fallback_notes or "").strip() or f"### Changed\n- Release {ver}."
 
     replacement = f"## [Unreleased]\n\n## [{ver}] - {today}\n\n{body}\n\n"
     new_text = text[: m.start()] + replacement + text[m.end() :].lstrip("\n")
@@ -224,14 +231,121 @@ def update_debian_changelog(ver: str, bullets: List[str]) -> None:
     DEB_CHANGELOG.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
 
 
-def cmd_set(target: str) -> int:
+def _compute_next_version(current: str, part: str) -> str:
+    major, minor, patch = parse_semver(current)
+    if part == "major":
+        return f"{major + 1}.0.0"
+    if part == "minor":
+        return f"{major}.{minor + 1}.0"
+    if part == "patch":
+        return f"{major}.{minor}.{patch + 1}"
+    raise ValueError(f"Unknown bump part: {part}")
+
+
+def _git_commits(rev_range: Optional[str]) -> List[Tuple[str, str]]:
+    """Return list of (subject, body) tuples for commits in rev_range."""
+    sep_field = "\x1f"
+    sep_rec = "\x1e"
+    args = ["git", "log", f"--pretty=format:%s{sep_field}%b{sep_rec}"]
+    if rev_range:
+        args.append(rev_range)
+    else:
+        args.extend(["-n", "1"])
+    res = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    commits: List[Tuple[str, str]] = []
+    for raw in res.stdout.split(sep_rec):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if sep_field in raw:
+            subj, body = raw.split(sep_field, 1)
+        else:
+            subj, body = raw, ""
+        subj = subj.strip()
+        if not subj or subj.startswith("chore(release):"):
+            continue
+        commits.append((subj, body.strip()))
+    return commits
+
+
+def _detect_bump_from_commits(commits: List[Tuple[str, str]]) -> str:
+    bump = "patch"
+    breaking_subj_re = re.compile(r"^[a-zA-Z]+(?:\([^)]+\))?!:")
+    feat_subj_re = re.compile(r"^feat(?:\([^)]+\))?:")
+    for subj, body in commits:
+        if breaking_subj_re.match(subj) or "BREAKING CHANGE:" in body or "BREAKING-CHANGE:" in body:
+            return "major"
+        if feat_subj_re.match(subj):
+            bump = "minor"
+    return bump
+
+
+def _format_commits_as_markdown(commits: List[Tuple[str, str]]) -> str:
+    added: List[str] = []
+    fixed: List[str] = []
+    changed: List[str] = []
+    feat_re = re.compile(r"^feat(?:\([^)]+\))?!?:\s*", re.IGNORECASE)
+    fix_re = re.compile(r"^fix(?:\([^)]+\))?!?:\s*", re.IGNORECASE)
+    other_re = re.compile(r"^(?:perf|refactor|chore|docs|style|test|build|ci)(?:\([^)]+\))?!?:\s*", re.IGNORECASE)
+    for subj, _body in commits:
+        if feat_re.match(subj):
+            added.append(feat_re.sub("", subj).strip())
+        elif fix_re.match(subj):
+            fixed.append(fix_re.sub("", subj).strip())
+        else:
+            changed.append(other_re.sub("", subj).strip())
+    sections: List[str] = []
+    if added:
+        sections.append("### Added\n" + "\n".join(f"- {item}" for item in added))
+    if fixed:
+        sections.append("### Fixed\n" + "\n".join(f"- {item}" for item in fixed))
+    if changed:
+        sections.append("### Changed\n" + "\n".join(f"- {item}" for item in changed))
+    return "\n\n".join(sections)
+
+
+def cmd_next(part: str) -> int:
+    print(_compute_next_version(read_version_file(), part))
+    return 0
+
+
+def cmd_detect_bump(rev_range: Optional[str]) -> int:
+    print(_detect_bump_from_commits(_git_commits(rev_range)))
+    return 0
+
+
+def cmd_unreleased_or_commits(rev_range: Optional[str]) -> int:
+    if CHANGELOG_MD.is_file():
+        text = CHANGELOG_MD.read_text(encoding="utf-8")
+        m = re.search(
+            r"^##\s+\[Unreleased\]\s*$(.*?)(?=^##\s+|\Z)",
+            text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        if m and m.group(1).strip():
+            print(m.group(1).strip())
+            return 0
+    md = _format_commits_as_markdown(_git_commits(rev_range))
+    if md:
+        print(md)
+    else:
+        print(f"### Changed\n- Release {read_version_file()}.")
+    return 0
+
+
+def cmd_set(target: str, notes_file: Optional[str] = None, date_str: Optional[str] = None) -> int:
     parse_semver(target)
-    today = datetime.date.today().isoformat()
+    today = date_str.strip() if date_str else datetime.date.today().isoformat()
+    fallback_notes: Optional[str] = None
+    if notes_file:
+        fallback_notes = pathlib.Path(notes_file).read_text(encoding="utf-8")
 
     VERSION_FILE.write_text(target + "\n", encoding="utf-8")
     update_windows_source(target)
     update_linux_source(target)
-    section = promote_changelog_md(target, today)
+    section = promote_changelog_md(target, today, fallback_notes=fallback_notes)
     bullets = changelog_bullets_for_debian(section, target)
     update_debian_changelog(target, bullets)
 
@@ -239,17 +353,9 @@ def cmd_set(target: str) -> int:
     return cmd_check(None)
 
 
-def cmd_bump(part: str) -> int:
-    major, minor, patch = parse_semver(read_version_file())
-    if part == "major":
-        target = f"{major + 1}.0.0"
-    elif part == "minor":
-        target = f"{major}.{minor + 1}.0"
-    elif part == "patch":
-        target = f"{major}.{minor}.{patch + 1}"
-    else:
-        raise ValueError(f"Unknown bump part: {part}")
-    return cmd_set(target)
+def cmd_bump(part: str, notes_file: Optional[str] = None, date_str: Optional[str] = None) -> int:
+    target = _compute_next_version(read_version_file(), part)
+    return cmd_set(target, notes_file=notes_file, date_str=date_str)
 
 
 def cmd_notes(version: Optional[str]) -> int:
@@ -271,11 +377,27 @@ def main() -> int:
 
     sub.add_parser("show", help="Print the current version from VERSION")
 
+    p_next = sub.add_parser("next", help="Print next SemVer without modifying files")
+    p_next.add_argument("part", choices=("patch", "minor", "major"))
+
+    p_detect = sub.add_parser("detect-bump", help="Detect SemVer bump from git commits")
+    p_detect.add_argument("rev_range", nargs="?", default=None)
+
+    p_notes_auto = sub.add_parser(
+        "unreleased-or-commits",
+        help="Print [Unreleased] notes if non-empty, else format git commits as Markdown",
+    )
+    p_notes_auto.add_argument("rev_range", nargs="?", default=None)
+
     p_set = sub.add_parser("set", help="Set exact SemVer (X.Y.Z) everywhere")
     p_set.add_argument("version")
+    p_set.add_argument("--notes-file", default=None, help="Fallback Markdown notes if [Unreleased] is empty")
+    p_set.add_argument("--date", dest="date_str", default=None, help="Override release date (YYYY-MM-DD)")
 
     p_bump = sub.add_parser("bump", help="Bump SemVer part everywhere")
     p_bump.add_argument("part", choices=("patch", "minor", "major"))
+    p_bump.add_argument("--notes-file", default=None, help="Fallback Markdown notes if [Unreleased] is empty")
+    p_bump.add_argument("--date", dest="date_str", default=None, help="Override release date (YYYY-MM-DD)")
 
     p_notes = sub.add_parser("notes", help="Extract CHANGELOG.md notes for a version")
     p_notes.add_argument("version", nargs="?", default=None)
@@ -286,10 +408,16 @@ def main() -> int:
             return cmd_check(args.tag)
         if args.cmd == "show":
             return cmd_show()
+        if args.cmd == "next":
+            return cmd_next(args.part)
+        if args.cmd == "detect-bump":
+            return cmd_detect_bump(args.rev_range)
+        if args.cmd == "unreleased-or-commits":
+            return cmd_unreleased_or_commits(args.rev_range)
         if args.cmd == "set":
-            return cmd_set(args.version)
+            return cmd_set(args.version, notes_file=args.notes_file, date_str=args.date_str)
         if args.cmd == "bump":
-            return cmd_bump(args.part)
+            return cmd_bump(args.part, notes_file=args.notes_file, date_str=args.date_str)
         if args.cmd == "notes":
             return cmd_notes(args.version)
     except Exception as exc:

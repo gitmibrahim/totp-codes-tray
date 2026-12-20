@@ -116,16 +116,16 @@ totp-codes-tray --toggle
 
 Windows and Linux share a single [SemVer](https://semver.org/) version tracked in [`VERSION`](VERSION) and documented in [`CHANGELOG.md`](CHANGELOG.md) ([Keep a Changelog](https://keepachangelog.com/) format, with platform prefixes where relevant).
 
+Every push to `master` automatically:
+1. Detects the SemVer bump from commit messages since the last tag (`feat:` → minor, `feat!:` / `BREAKING CHANGE:` → major, everything else → patch).
+2. Verifies parity and builds **both** `TOTPCodesTraySetup.exe` (Windows) and `totp-codes-tray_<ver>_all.deb` (Linux) stamped with the new version.
+3. Only after both builds pass, commits the bumped version files (`[skip ci]`), pushes the `vX.Y.Z` tag atomically, publishes a single GitHub Release with `SHA256SUMS.txt` and release notes, and updates the APT/PPA repos.
+
+To push to `master` without cutting a release, include `[skip release]` in the commit message. You can also manage versions manually with:
+
 ```bash
-# 1. Check that VERSION, TotpTray.cs, linux/totp_core.py, debian/changelog, and CHANGELOG.md match
 python3 scripts/version.py check
-
-# 2. Bump version across all files and promote [Unreleased] notes from CHANGELOG.md
 python3 scripts/version.py bump patch   # or: minor | major | set X.Y.Z
-
-# 3. Commit, tag, and push — CI verifies parity, builds Windows + Linux, and publishes one atomic Release
-git add -A && git commit -m "vX.Y.Z"
-git tag vX.Y.Z && git push origin master --tags
 ```
 
 ## Security & Privacy
