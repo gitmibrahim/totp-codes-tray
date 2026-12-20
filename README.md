@@ -65,7 +65,7 @@ Download `totp-codes-tray_<version>_all.deb` from [Releases](https://github.com/
 
 ```bash
 bash linux/build-deb.sh
-sudo apt install ./dist/totp-codes-tray_1.0.12_all.deb
+sudo apt install ./dist/totp-codes-tray_1.0.13_all.deb
 ```
 
 ### Option 3: Self-hosted APT repository (GitHub Pages)

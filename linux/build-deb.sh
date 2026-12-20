@@ -85,16 +85,7 @@ Description: Lightweight system tray app for 2FA (TOTP) codes
  (screen snip, webcam, image file, and clipboard paste).
 EOF
 
-cat > "$DEBIAN/postinst" <<'EOF'
-#!/bin/sh
-set -e
-if [ "$1" = "configure" ]; then
-  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
-  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
-fi
-exit 0
-EOF
-chmod 0755 "$DEBIAN/postinst"
+install -m 0755 "$REPO_ROOT/debian/postinst" "$DEBIAN/postinst"
 
 cat > "$DEBIAN/postrm" <<'EOF'
 #!/bin/sh
