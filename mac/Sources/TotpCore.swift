@@ -19,7 +19,7 @@ enum AppConfig {
     static let appName = "TOTP Codes Tray"
     static let appId = "totp-codes-tray"
     static let bundleId = "com.gitmibrahim.totp-codes-tray"
-    static let appVersion = "1.1.1"
+    static let appVersion = "1.2.0"
     static let repoOwner = "gitmibrahim"
     static let repoName = "totp-codes-tray"
     static let defaultShortcut = "Ctrl+Cmd+T"

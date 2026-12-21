@@ -1,8 +1,16 @@
+totp-codes-tray (1.2.0-1~noble1) noble; urgency=medium
+
+  * macOS: Native Swift + AppKit universal menu bar app (mac/) with zero external dependencies — monochrome template "2FA" menu bar icon, 278px floating popup with live 30s countdown bar & firework sparkles, light/dark theme, macOS Keychain-backed encrypted storage (0600 keyfile fallback), Carbon global hotkey (⌃⌘T, no Accessibility permission required), otpauth:// and otpauth-migration:// import/export, Vision + CoreImage QR scanner (interactive screen region, live AVFoundation camera with Mirror & Anti-glare backdrop, image file, clipboard paste), LaunchAgent autostart, and GitHub Releases auto-updater.
+  * macOS: Universal build & DMG packaging script (mac/build-app.sh), installer/uninstaller (mac/install.sh), cross-platform version parity in scripts/version.py, and CI build-macos job in .github/workflows/release.yml publishing TOTPCodesTray.dmg.
+
+ -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 12:18:13 +0000
+
 totp-codes-tray (1.1.1-1~noble1) noble; urgency=medium
 
   * Windows: Use logical Cursor.Position instead of raw WH_MOUSE_LL physical coordinates in the outside-click mouse hook so clicks on popup buttons (including quick QR scan) aren't dismissed early on DPI-scaled displays (e.g. 125%/150%).
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 09:45:16 +0000
+
 
 totp-codes-tray (1.1.0-1~noble1) noble; urgency=medium
 
@@ -14,11 +22,13 @@ totp-codes-tray (1.1.0-1~noble1) noble; urgency=medium
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 09:19:45 +0000
 
 
+
 totp-codes-tray (1.0.15-1~noble1) noble; urgency=medium
 
   * Move available update button to blue top header bar
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 08:51:08 +0000
+
 
 
 
@@ -28,6 +38,7 @@ totp-codes-tray (1.0.14-1~noble1) noble; urgency=medium
   * Windows: Scan recent GitHub releases when /releases/latest lacks a .exe asset (e.g. Linux-only releases), skipping drafts and prereleases, so updates are no longer missed.
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 21:39:52 +0000
+
 
 
 
@@ -42,6 +53,7 @@ totp-codes-tray (1.0.13-1~noble1) noble; urgency=medium
 
 
 
+
 totp-codes-tray (1.0.12-1~noble1) noble; urgency=medium
 
   * Auto-register global shortcut via GNOME gsettings and XDG Desktop Portal.
@@ -49,6 +61,7 @@ totp-codes-tray (1.0.12-1~noble1) noble; urgency=medium
   * Open popup on cold start when invoked with --show or --toggle.
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 17:06:00 +0200
+
 
 
 
