@@ -224,7 +224,8 @@ jobs:
 
   build-macos:
     needs: verify
-    runs-on: macos-latest
+    # macos-15 avoids macos-latest (macos-26) queue contention (~10m wait per run)
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         env:
@@ -253,9 +254,24 @@ jobs:
             --notes-file release-meta/release-notes.md \
             --date "${DATE}"
 
+      - name: Get macOS Swift toolchain key
+        id: swift-env
+        run: |
+          echo "os=$(sw_vers -productVersion)" >> "$GITHUB_OUTPUT"
+          echo "swift=$(swiftc --version | head -n 1 | shasum -a 256 | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Swift module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/swift-module-cache
+          key: swift-modcache-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift-env.outputs.os }}-${{ steps.swift-env.outputs.swift }}
+          restore-keys: |
+            swift-modcache-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift-env.outputs.os }}-
+
       - name: Build universal macOS app & DMG
         env:
           CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY || '-' }}
+          SWIFT_MODULE_CACHE: ${{ runner.temp }}/swift-module-cache
         run: bash mac/build-app.sh --arch universal
 
       - name: Inspect macOS bundle & DMG

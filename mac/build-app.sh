@@ -115,11 +115,17 @@ trap 'rm -rf "$WORK"' EXIT
 compile_target() {
   local arch="$1"
   local out="$2"
+  local cache_args=()
+  if [[ -n "${SWIFT_MODULE_CACHE:-}" ]]; then
+    mkdir -p "${SWIFT_MODULE_CACHE}/${arch}"
+    cache_args=(-module-cache-path "${SWIFT_MODULE_CACHE}/${arch}")
+  fi
   echo "  -> Compiling $arch..."
   swiftc \
     -O \
     -swift-version 5 \
     -target "${arch}-apple-macos${MIN_MACOS}" \
+    ${cache_args[@]+"${cache_args[@]}"} \
     "${FRAMEWORKS[@]}" \
     -o "$out" \
     "${SOURCES[@]}"
@@ -130,8 +136,24 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 HOST_ARCH="$(uname -m)"
 if [[ "$ARCH_MODE" == "universal" ]]; then
-  compile_target "arm64" "$WORK/bin-arm64"
-  compile_target "x86_64" "$WORK/bin-x86_64"
+  echo "  -> Compiling arm64 and x86_64 in parallel..."
+  compile_target "arm64" "$WORK/bin-arm64" >"$WORK/log-arm64" 2>&1 &
+  pid_arm64=$!
+  compile_target "x86_64" "$WORK/bin-x86_64" >"$WORK/log-x86_64" 2>&1 &
+  pid_x86_64=$!
+
+  rc_arm64=0
+  rc_x86_64=0
+  wait "$pid_arm64" || rc_arm64=$?
+  wait "$pid_x86_64" || rc_x86_64=$?
+
+  cat "$WORK/log-arm64"
+  cat "$WORK/log-x86_64"
+  if [[ "$rc_arm64" -ne 0 || "$rc_x86_64" -ne 0 ]]; then
+    echo "Error: Compilation failed (arm64=$rc_arm64, x86_64=$rc_x86_64)." >&2
+    exit 1
+  fi
+
   lipo -create -output "$MACOS_DIR/$APP_NAME" "$WORK/bin-arm64" "$WORK/bin-x86_64"
   HOST_BIN="$WORK/bin-${HOST_ARCH}"
   if [[ ! -x "$HOST_BIN" ]]; then
@@ -216,7 +238,7 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
     -volname "$APP_NAME" \
     -srcfolder "$DMG_STAGE" \
     -ov \
-    -format UDZO \
+    -format ULFO \
     "$DMG_PATH" >/dev/null
 
   if [[ "$SIGN_IDENTITY" != "-" ]]; then
