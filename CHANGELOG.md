@@ -9,6 +9,8 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-21
+
 ### Added
 - **All**: Type-to-focus (incremental prefix search) in the account list — typing focuses the first matching account (case-insensitive), keeps narrowing as you type, cycles through matches when repeating the same letter, supports `Backspace`, and resets after 1 second or on navigation/click.
 
