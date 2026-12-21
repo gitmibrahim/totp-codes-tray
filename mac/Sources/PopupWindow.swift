@@ -1069,11 +1069,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         switch event.keyCode {
         case 53: // Escape
             resetTypeAhead()
-            if inInput {
-                panel.makeFirstResponder(listView)
-            } else {
-                hide(restoreFocus: true)
-            }
+            hide(restoreFocus: true)
             return true
         case 48: // Tab
             if !inInput { resetTypeAhead() }

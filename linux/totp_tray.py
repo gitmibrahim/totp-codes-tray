@@ -1231,10 +1231,7 @@ class PopupWindow(Gtk.Window):
 
         if key == Gdk.KEY_Escape:
             self._reset_type_ahead()
-            if in_list:
-                self.hide_popup(True)
-            else:
-                self.code_list.grab_focus()
+            self.hide_popup(True)
             return True
 
         if in_list:

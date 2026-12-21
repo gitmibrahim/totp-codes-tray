@@ -3331,8 +3331,8 @@ class PopupForm : Form
     }
 
     // Keyboard: in the list Up/Down/Home/End move, typing focuses a matching account,
-    // Enter copies + closes + restores focus, Esc closes + restores focus.
-    // Tab goes to the Name box; in the add form Enter moves on / adds, Esc or Up returns to the list.
+    // Enter copies + closes + restores focus, and Esc closes + restores focus from anywhere in the popup.
+    // Tab goes to the Name box; in the add form Enter moves on / adds, Up returns to the list.
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         Control active = FocusedControl();
@@ -3342,7 +3342,7 @@ class PopupForm : Form
         if (keyData == Keys.Escape)
         {
             ResetTypeAhead();
-            if (inList) HidePopup(true); else list.Focus();
+            HidePopup(true);
             return true;
         }
         if (inList)
