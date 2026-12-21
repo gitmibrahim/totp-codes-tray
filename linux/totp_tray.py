@@ -203,6 +203,15 @@ def _build_css(pal: Palette) -> bytes:
     box.totp-footer {{
         background-color: {_hex(pal.row_alt)};
     }}
+    box.totp-update-header {{
+        background-color: {_hex(pal.row_alt)};
+        border-bottom: 1px solid {_hex(pal.border)};
+    }}
+    label.totp-update-label {{
+        color: {_hex(pal.name)};
+        font-weight: 600;
+        font-size: 12px;
+    }}
     entry.totp-input, textview.totp-textarea, textview.totp-textarea text {{
         background-color: {_hex(pal.input_bg)};
         color: {_hex(pal.text)};
@@ -234,11 +243,11 @@ def _build_css(pal: Palette) -> bytes:
     }}
     button.totp-update {{
         background-image: none;
-        background-color: {_hex(pal.green)};
+        background-color: {_hex(pal.blue)};
         color: #ffffff;
         border: none;
         border-radius: 2px;
-        padding: 2px 8px;
+        padding: 2px 10px;
         font-weight: 600;
         font-size: 12px;
         min-height: 20px;
@@ -745,6 +754,7 @@ def _make_export_icon_button(pal_getter: Callable[[], Palette], tooltip: str, on
 
 
 class PopupWindow(Gtk.Window):
+    HEADER_H = 37
     EMPTY_H = 70
 
     def __init__(
@@ -763,6 +773,7 @@ class PopupWindow(Gtk.Window):
         self.last_hide_time = 0.0
         self._prev_x11_window = 0
         self._timer_id = 0
+        self._has_update = False
 
         self.set_title(APP_NAME)
         self.set_decorated(False)
@@ -780,6 +791,33 @@ class PopupWindow(Gtk.Window):
         outer.set_margin_start(1)
         outer.set_margin_end(1)
         self.add(outer)
+
+        # Top header bar shown only when an update is available
+        self.update_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.update_header.get_style_context().add_class("totp-update-header")
+        self.update_header.set_no_show_all(True)
+
+        self.lbl_update = Gtk.Label(label="Update available")
+        self.lbl_update.set_xalign(0.0)
+        self.lbl_update.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_update.set_margin_start(10)
+        self.lbl_update.set_margin_top(6)
+        self.lbl_update.set_margin_bottom(6)
+        self.lbl_update.get_style_context().add_class("totp-update-label")
+        self.update_header.pack_start(self.lbl_update, True, True, 0)
+
+        self.btn_update = Gtk.Button(label="Update")
+        self.btn_update.get_style_context().add_class("totp-update")
+        self.btn_update.set_can_focus(False)
+        self.btn_update.set_valign(Gtk.Align.CENTER)
+        self.btn_update.set_size_request(58, 24)
+        self.btn_update.set_margin_end(10)
+        self.btn_update.set_margin_top(6)
+        self.btn_update.set_margin_bottom(6)
+        self.btn_update.set_tooltip_text("Install available update...")
+        self.btn_update.connect("clicked", lambda _b: (self.hide_popup(False), self.on_update()))
+        self.update_header.pack_start(self.btn_update, False, False, 0)
+        outer.pack_start(self.update_header, False, False, 0)
 
         self.code_list = CodeListArea(accounts, self._copy_account)
         outer.pack_start(self.code_list, True, True, 0)
@@ -804,14 +842,6 @@ class PopupWindow(Gtk.Window):
         self.lbl_status.set_ellipsize(Pango.EllipsizeMode.END)
         set_status_class(self.lbl_status, "totp-muted")
         top_row.pack_start(self.lbl_status, True, True, 0)
-
-        self.btn_update = Gtk.Button(label="Update")
-        self.btn_update.get_style_context().add_class("totp-update")
-        self.btn_update.set_can_focus(False)
-        self.btn_update.set_no_show_all(True)
-        self.btn_update.set_tooltip_text("Install available update...")
-        self.btn_update.connect("clicked", lambda _b: (self.hide_popup(False), self.on_update()))
-        top_row.pack_start(self.btn_update, False, False, 0)
 
         self.btn_import = _make_import_icon_button(
             lambda: self.pal,
@@ -894,14 +924,15 @@ class PopupWindow(Gtk.Window):
     def _layout_popup(self) -> None:
         has_acc = bool(self.accounts)
         self.countdown.set_visible(has_acc)
+        header_h = self.HEADER_H if self._has_update else 0
         wa = self._monitor_workarea()
         footer_h = 84 + (CountdownStrip.STRIP_H if has_acc else 0)
         raw_h = len(self.accounts) * CodeListArea.ROW_H if has_acc else self.EMPTY_H
-        max_h = max(CodeListArea.ROW_H * 2, wa.height - footer_h - 24)
+        max_h = max(CodeListArea.ROW_H * 2, wa.height - footer_h - header_h - 24)
         list_h = min(raw_h, max_h)
         self.code_list.set_size_request(CodeListArea.ROW_W, list_h)
         total_w = CodeListArea.ROW_W + 2
-        total_h = list_h + footer_h + 2
+        total_h = header_h + list_h + footer_h + 2
         self.resize(total_w, total_h)
 
     def _position_popup(self) -> None:
@@ -966,12 +997,19 @@ class PopupWindow(Gtk.Window):
 
     def set_update_available(self, version: Optional[Tuple[int, ...]]) -> None:
         if version:
-            self.btn_update.set_tooltip_text(
-                f"Install update {Updater.format_version(version)}..."
-            )
+            ver = Updater.format_version(version)
+            self._has_update = True
+            self.lbl_update.set_text(f"Update {ver} available")
+            self.btn_update.set_tooltip_text(f"Install update {ver}...")
+            self.lbl_update.show()
             self.btn_update.show()
+            self.update_header.show()
         else:
-            self.btn_update.hide()
+            self._has_update = False
+            self.update_header.hide()
+        self._layout_popup()
+        if self.get_visible():
+            self._position_popup()
 
     def _on_tick(self) -> bool:
         if not self.get_visible():
@@ -992,8 +1030,6 @@ class PopupWindow(Gtk.Window):
         self.show_all()
         if not self.accounts:
             self.countdown.hide()
-        if not self.btn_update.get_tooltip_text() or not self.btn_update.get_visible():
-            pass
         self._position_popup()
         self.present()
         if not self.accounts:

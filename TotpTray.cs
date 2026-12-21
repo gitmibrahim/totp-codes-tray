@@ -2679,6 +2679,7 @@ class HotKeyManager : IDisposable
 
 class PopupForm : Form
 {
+    const int HeaderH = 36;
     const int FooterH = 84;
     const int EmptyH = 70;
     const int EM_SETCUEBANNER = 0x1501;
@@ -2688,6 +2689,8 @@ class PopupForm : Form
     static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
 
     readonly List<Account> accounts;
+    readonly Panel updateHeader = new Panel();
+    readonly Label lblUpdate = new Label();
     readonly CodeList list = new CodeList();
     readonly CountdownFooterPanel footer = new CountdownFooterPanel();
     readonly Label status = new Label();
@@ -2703,6 +2706,7 @@ class PopupForm : Form
     IntPtr mouseHook = IntPtr.Zero;
     Palette pal = Palette.Light;
     IntPtr prevForeground = IntPtr.Zero;
+    bool hasUpdate;
 
     public int LastHideTick;
     public event Action ImportRequested;
@@ -2722,6 +2726,26 @@ class PopupForm : Form
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
 
+        updateHeader.Visible = false;
+        Controls.Add(updateHeader);
+
+        lblUpdate.AutoSize = false;
+        lblUpdate.Font = Fonts.Small;
+        lblUpdate.TextAlign = ContentAlignment.MiddleLeft;
+        lblUpdate.Text = "Update available";
+        updateHeader.Controls.Add(lblUpdate);
+
+        btnUpdate.Text = "Update";
+        btnUpdate.Font = Fonts.Small;
+        btnUpdate.FlatStyle = FlatStyle.Flat;
+        btnUpdate.FlatAppearance.BorderSize = 0;
+        btnUpdate.ForeColor = Color.White;
+        btnUpdate.Cursor = Cursors.Hand;
+        btnUpdate.TabStop = false;
+        btnUpdate.Click += delegate { HidePopup(false); if (UpdateRequested != null) UpdateRequested(); };
+        updateHeader.Controls.Add(btnUpdate);
+        tip.SetToolTip(btnUpdate, "Install available update...");
+
         list.Items = accounts;
         list.RowActivated += delegate(Account a) { CopyAccount(a); };
         list.TabIndex = 0;
@@ -2732,7 +2756,7 @@ class PopupForm : Form
 
         status.AutoSize = false;
         status.Font = Fonts.Small;
-        status.SetBounds(42, 10, CodeList.RowW - 106, 20);
+        status.SetBounds(10, 10, CodeList.RowW - 74, 20);
         footer.Controls.Add(status);
 
         btnImport.Text = "";
@@ -2756,19 +2780,6 @@ class PopupForm : Form
         btnExport.Click += delegate { HidePopup(false); if (ExportRequested != null) ExportRequested(); };
         footer.Controls.Add(btnExport);
         tip.SetToolTip(btnExport, "Export accounts...");
-
-        btnUpdate.Text = "Update";
-        btnUpdate.Font = Fonts.Small;
-        btnUpdate.FlatStyle = FlatStyle.Flat;
-        btnUpdate.FlatAppearance.BorderSize = 0;
-        btnUpdate.ForeColor = Color.White;
-        btnUpdate.Cursor = Cursors.Hand;
-        btnUpdate.TabStop = false;
-        btnUpdate.Visible = false;
-        btnUpdate.SetBounds(CodeList.RowW - 122, 8, 56, 22);
-        btnUpdate.Click += delegate { HidePopup(false); if (UpdateRequested != null) UpdateRequested(); };
-        footer.Controls.Add(btnUpdate);
-        tip.SetToolTip(btnUpdate, "Install available update...");
 
         ConfigureInput(tbName, "Name", 10, 88, 0);
         ConfigureInput(tbKey, "Key", 104, 110, 1);
@@ -2844,7 +2855,9 @@ class PopupForm : Form
         btnExport.FlatAppearance.MouseDownBackColor = pal.Sel;
         btnExport.ForeColor = pal.Blue;
         btnExport.Invalidate();
-        btnUpdate.BackColor = pal.Green;
+        updateHeader.BackColor = pal.RowAlt;
+        lblUpdate.ForeColor = pal.Name;
+        btnUpdate.BackColor = pal.Blue;
         btnUpdate.ForeColor = Color.White;
         btnUpdate.Invalidate();
         list.Pal = pal;
@@ -2922,23 +2935,29 @@ class PopupForm : Form
     {
         bool hasAccounts = accounts.Count > 0;
         int totalW = CodeList.RowW;
+        int headerOff = hasUpdate ? (HeaderH + 1) : 0;
         int topOff = hasAccounts ? 30 : 0;
         int footerH = FooterH + topOff;
         int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
-        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - 24);
+        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - headerOff - 24);
         int listH = Math.Min(rawH, maxH);
-        list.SetBounds(1, 1, totalW, listH);
+        if (hasUpdate)
+        {
+            updateHeader.SetBounds(1, 1, totalW, HeaderH);
+            lblUpdate.SetBounds(10, 0, totalW - 84, HeaderH);
+            btnUpdate.SetBounds(totalW - 68, (HeaderH - 24) / 2, 58, 24);
+        }
+        updateHeader.Visible = hasUpdate;
+        list.SetBounds(1, 1 + headerOff, totalW, listH);
         footer.ShowCountdown = hasAccounts;
-        footer.SetBounds(1, 1 + listH, totalW, footerH);
-        int rightEdge = btnUpdate.Visible ? (totalW - 128) : (totalW - 64);
-        status.SetBounds(10, 10 + topOff, Math.Max(40, rightEdge - 10), 20);
-        btnUpdate.SetBounds(totalW - 122, 8 + topOff, 56, 22);
+        footer.SetBounds(1, 1 + headerOff + listH, totalW, footerH);
+        status.SetBounds(10, 10 + topOff, totalW - 74, 20);
         btnImport.SetBounds(totalW - 60, 8 + topOff, 24, 22);
         btnExport.SetBounds(totalW - 34, 8 + topOff, 24, 22);
         tbName.SetBounds(10, 40 + topOff, 88, 24);
         tbKey.SetBounds(104, 40 + topOff, totalW - 168, 24);
         btnAdd.SetBounds(totalW - 58, 39 + topOff, 48, tbName.Height + 2);
-        ClientSize = new Size(totalW + 2, listH + footerH + 2);
+        ClientSize = new Size(totalW + 2, headerOff + listH + footerH + 2);
     }
 
     void UpdateCodes()
@@ -3002,14 +3021,17 @@ class PopupForm : Form
     {
         if (version != null)
         {
-            btnUpdate.Visible = true;
-            tip.SetToolTip(btnUpdate, "Install update " + Updater.FormatVersion(version) + "...");
+            string ver = Updater.FormatVersion(version);
+            hasUpdate = true;
+            lblUpdate.Text = "Update " + ver + " available";
+            tip.SetToolTip(btnUpdate, "Install update " + ver + "...");
         }
         else
         {
-            btnUpdate.Visible = false;
+            hasUpdate = false;
         }
         LayoutPopup();
+        if (Visible) Location = PopupLocation();
     }
 
     void StartMouseHook()
