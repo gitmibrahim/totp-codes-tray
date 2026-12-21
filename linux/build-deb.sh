@@ -67,6 +67,9 @@ StartupNotify=false
 EOF
 chmod 0644 "$DESKTOP_DIR/$APP_ID.desktop"
 
+install -D -m 0644 "$REPO_ROOT/debian/totp-codes-tray.metainfo.xml" \
+  "$ROOT/usr/share/metainfo/$APP_ID.metainfo.xml"
+
 # Debian package metadata
 INSTALLED_KB="$(du -sk "$ROOT/usr" | cut -f1)"
 cat > "$DEBIAN/control" <<EOF

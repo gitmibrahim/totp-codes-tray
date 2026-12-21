@@ -4,6 +4,48 @@ A lightweight system tray app for 2FA (TOTP) codes on **Windows** and **Linux**:
 - **Windows**: single-file pure C# 5 app using the built-in .NET Framework compiler (`TotpTray.cs`) — **zero external dependencies**.
 - **Linux**: native Python 3 + GTK 3 app (`linux/`) using OS libraries — **zero pip dependencies**, supporting both X11 and Wayland.
 
+## Screenshots
+
+![TOTP Codes Tray states overview across Linux GTK 3 and Windows WinForms](docs/screenshots/states-overview.png)
+
+### Linux (GTK 3)
+
+| Light theme | Dark theme | Copied (`Enter` / click) | Expiring (`<= 5s`) |
+| :---: | :---: | :---: | :---: |
+| ![Linux light theme](docs/screenshots/linux/popup-light.png) | ![Linux dark theme](docs/screenshots/linux/popup-dark.png) | ![Linux copied state](docs/screenshots/linux/popup-copied.png) | ![Linux expiring countdown](docs/screenshots/linux/popup-expiring.png) |
+
+| Update available | Add account form | Empty state | Tray menu |
+| :---: | :---: | :---: | :---: |
+| ![Linux update header](docs/screenshots/linux/popup-update-available.png) | ![Linux add form](docs/screenshots/linux/popup-add-form.png) | ![Linux empty state](docs/screenshots/linux/popup-empty.png) | ![Linux tray context menu](docs/screenshots/linux/tray-menu.png) |
+
+| Import (URL / QR) | Export accounts |
+| :---: | :---: |
+| ![Linux import dialog](docs/screenshots/linux/dialog-import.png) | ![Linux export dialog](docs/screenshots/linux/dialog-export.png) |
+
+| Open shortcut | Update available dialog |
+| :---: | :---: |
+| ![Linux shortcut dialog](docs/screenshots/linux/dialog-shortcut.png) | ![Linux update dialog](docs/screenshots/linux/dialog-update.png) |
+
+### Windows (WinForms)
+
+| Light theme | Dark theme | Copied (`Enter` / click) | Expiring (`<= 5s`) |
+| :---: | :---: | :---: | :---: |
+| ![Windows light theme](docs/screenshots/windows/popup-light.png) | ![Windows dark theme](docs/screenshots/windows/popup-dark.png) | ![Windows copied state](docs/screenshots/windows/popup-copied.png) | ![Windows expiring countdown](docs/screenshots/windows/popup-expiring.png) |
+
+| Update available | Add account form | Empty state | Tray menu |
+| :---: | :---: | :---: | :---: |
+| ![Windows update header](docs/screenshots/windows/popup-update-available.png) | ![Windows add form](docs/screenshots/windows/popup-add-form.png) | ![Windows empty state](docs/screenshots/windows/popup-empty.png) | ![Windows tray context menu](docs/screenshots/windows/tray-menu.png) |
+
+| Import (URL / QR) | Export accounts |
+| :---: | :---: |
+| ![Windows import dialog](docs/screenshots/windows/dialog-import.png) | ![Windows export dialog](docs/screenshots/windows/dialog-export.png) |
+
+| Open shortcut | Update available dialog |
+| :---: | :---: |
+| ![Windows shortcut dialog](docs/screenshots/windows/dialog-shortcut.png) | ![Windows update dialog](docs/screenshots/windows/dialog-update.png) |
+
+<sub>All screenshots use synthetic RFC 6238 demo accounts — no real secrets.</sub>
+
 ## Features
 
 - **System tray popup** with live 30-second countdown bars and RFC 6238 / 4226 6-digit codes.

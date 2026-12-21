@@ -17,6 +17,8 @@ override_dh_auto_install:
 	done
 	install -D -m 0644 debian/totp-codes-tray.desktop \
 		debian/totp-codes-tray/usr/share/applications/totp-codes-tray.desktop
+	install -D -m 0644 debian/totp-codes-tray.metainfo.xml \
+		debian/totp-codes-tray/usr/share/metainfo/totp-codes-tray.metainfo.xml
 
 override_dh_auto_clean:
 	rm -rf debian/icons

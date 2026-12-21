@@ -527,7 +527,7 @@ jobs:
 
             tar -C "$REPO_DIR" \
               --exclude=.git --exclude=.github --exclude=build --exclude=dist \
-              --exclude=__pycache__ --exclude='*.pyc' \
+              --exclude=__pycache__ --exclude='*.pyc' --exclude=docs \
               -cf - . | tar -C "$SRC_DIR" -xf -
 
             python3 - "$SRC_DIR/debian/changelog" "$PKG_NAME" "$APP_VERSION" "$SRC_VER" "$SERIES" <<'PY'
