@@ -4,10 +4,14 @@ All notable changes to **TOTP Codes Tray** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-Windows and Linux share a single version number tracked in [`VERSION`](VERSION);
-platform-specific entries are prefixed with **Windows** or **Linux**.
+Windows, Linux, and macOS share a single version number tracked in [`VERSION`](VERSION);
+platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**.
 
 ## [Unreleased]
+
+### Added
+- **macOS**: Native Swift + AppKit universal menu bar app (`mac/`) with zero external dependencies — monochrome template `"2FA"` menu bar icon, 278px floating popup with live 30s countdown bar & firework sparkles, light/dark theme, macOS Keychain-backed encrypted storage (`0600` keyfile fallback), Carbon global hotkey (`⌃⌘T`, no Accessibility permission required), `otpauth://` and `otpauth-migration://` import/export, Vision + CoreImage QR scanner (interactive screen region, live AVFoundation camera with Mirror & Anti-glare backdrop, image file, clipboard paste), LaunchAgent autostart, and GitHub Releases auto-updater.
+- **macOS**: Universal build & DMG packaging script (`mac/build-app.sh`), installer/uninstaller (`mac/install.sh`), cross-platform version parity in `scripts/version.py`, and CI `build-macos` job in `.github/workflows/release.yml` publishing `TOTPCodesTray.dmg`.
 
 ## [1.1.1] - 2026-12-21
 

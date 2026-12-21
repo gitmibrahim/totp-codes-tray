@@ -1,0 +1,1034 @@
+// PopupWindow.swift - 278px floating menu bar popup for TOTP Codes Tray (macOS)
+//
+// Matches the exact visual design and keyboard workflow of TotpTray.cs and linux/totp_tray.py:
+// - Persistent top header bar: right-aligned Import & Export vector-glyph buttons,
+//   with blue Update button prepended left when an update is available
+// - Owner-drawn CodeListView (62px rows, alternating shading, selection highlight,
+//   bold grouped 6-digit codes, transient green "Copied" badge, scroll thumb, hover cursor)
+// - Owner-drawn CountdownStripView (seamless 3px bar, blue -> red <= 5s, firework sparkles,
+//   centered bold seconds timer)
+// - Inline Add account footer with quick QR camera viewfinder icon button
+// - Keyboard nav: Up/Down wrap-around, Home/End, Enter copy+close+restore, Esc close+restore
+
+import AppKit
+import Foundation
+
+// MARK: - Custom Vector Glyph Header Buttons
+
+final class HeaderActionButton: NSButton {
+    enum Kind { case importGlyph, exportGlyph }
+
+    let kind: Kind
+    let labelText: String
+    private var hovering = false
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    init(kind: Kind, title: String, tooltip: String, target: AnyObject?, action: Selector?) {
+        self.kind = kind
+        self.labelText = title
+        super.init(frame: .zero)
+        self.toolTip = tooltip
+        self.target = target
+        self.action = action
+        self.isBordered = false
+        self.setButtonType(.momentaryChange)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let pal = Palette.current
+        if hovering {
+            let bgPath = NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3)
+            pal.sel.setFill()
+            bgPath.fill()
+        }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: pal.blue,
+        ]
+        let s = labelText as NSString
+        let sz = s.size(withAttributes: attrs)
+        let glyphW: CGFloat = 14
+        let gap: CGFloat = 5
+        let totalW = glyphW + gap + sz.width
+        let x0 = (bounds.width - totalW) / 2.0
+        let cx = x0 + glyphW / 2.0
+        let cy = bounds.height / 2.0
+
+        pal.blue.setStroke()
+        let p = NSBezierPath()
+        p.lineWidth = 1.5
+        p.lineCapStyle = .round
+        p.lineJoinStyle = .round
+        if kind == .importGlyph {
+            p.move(to: NSPoint(x: cx, y: cy - 5))
+            p.line(to: NSPoint(x: cx, y: cy + 2))
+            p.move(to: NSPoint(x: cx - 3, y: cy - 1))
+            p.line(to: NSPoint(x: cx, y: cy + 2))
+            p.line(to: NSPoint(x: cx + 3, y: cy - 1))
+            p.move(to: NSPoint(x: cx - 5, y: cy + 2))
+            p.line(to: NSPoint(x: cx - 5, y: cy + 5))
+            p.line(to: NSPoint(x: cx + 5, y: cy + 5))
+            p.line(to: NSPoint(x: cx + 5, y: cy + 2))
+        } else {
+            p.move(to: NSPoint(x: cx - 1, y: cy - 4))
+            p.line(to: NSPoint(x: cx - 5, y: cy - 4))
+            p.line(to: NSPoint(x: cx - 5, y: cy + 5))
+            p.line(to: NSPoint(x: cx + 4, y: cy + 5))
+            p.line(to: NSPoint(x: cx + 4, y: cy + 1))
+            p.move(to: NSPoint(x: cx - 1, y: cy + 1))
+            p.line(to: NSPoint(x: cx + 5, y: cy - 5))
+            p.move(to: NSPoint(x: cx + 1, y: cy - 5))
+            p.line(to: NSPoint(x: cx + 5, y: cy - 5))
+            p.line(to: NSPoint(x: cx + 5, y: cy - 1))
+        }
+        p.stroke()
+
+        s.draw(at: NSPoint(x: x0 + glyphW + gap, y: (bounds.height - sz.height) / 2.0), withAttributes: attrs)
+    }
+}
+
+final class QrScanIconButton: NSButton {
+    private var hovering = false
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    init(tooltip: String, target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        self.toolTip = tooltip
+        self.target = target
+        self.action = action
+        self.isBordered = false
+        self.setButtonType(.momentaryChange)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let pal = Palette.current
+        if hovering {
+            let bgPath = NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3)
+            pal.sel.setFill()
+            bgPath.fill()
+        }
+        let cx = bounds.width / 2.0
+        let cy = bounds.height / 2.0
+        let o: CGFloat = 8.0
+        let arm: CGFloat = 4.0
+
+        pal.blue.setStroke()
+        pal.blue.setFill()
+        let p = NSBezierPath()
+        p.lineWidth = 1.6
+        p.lineCapStyle = .round
+        p.lineJoinStyle = .round
+        p.move(to: NSPoint(x: cx - o, y: cy - o + arm)); p.line(to: NSPoint(x: cx - o, y: cy - o)); p.line(to: NSPoint(x: cx - o + arm, y: cy - o))
+        p.move(to: NSPoint(x: cx + o - arm, y: cy - o)); p.line(to: NSPoint(x: cx + o, y: cy - o)); p.line(to: NSPoint(x: cx + o, y: cy - o + arm))
+        p.move(to: NSPoint(x: cx - o, y: cy + o - arm)); p.line(to: NSPoint(x: cx - o, y: cy + o)); p.line(to: NSPoint(x: cx - o + arm, y: cy + o))
+        p.move(to: NSPoint(x: cx + o - arm, y: cy + o)); p.line(to: NSPoint(x: cx + o, y: cy + o)); p.line(to: NSPoint(x: cx + o, y: cy + o - arm))
+        p.stroke()
+
+        NSRect(x: cx - 5, y: cy - 5, width: 4, height: 4).fill()
+        NSRect(x: cx + 1, y: cy - 5, width: 4, height: 4).fill()
+        NSRect(x: cx - 5, y: cy + 1, width: 4, height: 4).fill()
+        NSRect(x: cx + 1, y: cy + 1, width: 2, height: 2).fill()
+        NSRect(x: cx + 3, y: cy + 3, width: 2, height: 2).fill()
+    }
+}
+
+// MARK: - Owner-Drawn Code List
+
+final class CodeListView: NSView {
+    static let rowW: CGFloat = 278
+    static let rowH: CGFloat = 62
+
+    var accountsProvider: () -> [Account]
+    var onActivate: (Account) -> Void
+    var selected: Int = -1
+    var scrollOffset: CGFloat = 0
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    init(accountsProvider: @escaping () -> [Account], onActivate: @escaping (Account) -> Void) {
+        self.accountsProvider = accountsProvider
+        self.onActivate = onActivate
+        super.init(frame: .zero)
+        let accs = accountsProvider()
+        self.selected = accs.isEmpty ? -1 : 0
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    private func maxScroll() -> CGFloat {
+        max(0, CGFloat(accountsProvider().count) * Self.rowH - bounds.height)
+    }
+
+    private func clampScroll() {
+        let m = maxScroll()
+        if scrollOffset < 0 { scrollOffset = 0 }
+        else if scrollOffset > m { scrollOffset = m }
+    }
+
+    private func ensureVisible(_ idx: Int) {
+        let accs = accountsProvider()
+        guard idx >= 0, idx < accs.count else { return }
+        let top = CGFloat(idx) * Self.rowH
+        let bottom = top + Self.rowH
+        if top < scrollOffset {
+            scrollOffset = top
+        } else if bounds.height > 0 && bottom > scrollOffset + bounds.height {
+            scrollOffset = bottom - bounds.height
+        }
+        clampScroll()
+    }
+
+    func selectRow(_ idx: Int) {
+        let accs = accountsProvider()
+        if accs.isEmpty {
+            selected = -1
+            scrollOffset = 0
+            needsDisplay = true
+            return
+        }
+        let clamped = max(0, min(accs.count - 1, idx))
+        selected = clamped
+        ensureVisible(clamped)
+        needsDisplay = true
+    }
+
+    func activateSelected() {
+        let accs = accountsProvider()
+        if selected >= 0 && selected < accs.count {
+            onActivate(accs[selected])
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let idx = Int((p.y + scrollOffset) / Self.rowH)
+        let count = accountsProvider().count
+        if idx >= 0 && idx < count {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let accs = accountsProvider()
+        let idx = Int((p.y + scrollOffset) / Self.rowH)
+        if idx >= 0 && idx < accs.count {
+            window?.makeFirstResponder(self)
+            selectRow(idx)
+            activateSelected()
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard maxScroll() > 0 else { return }
+        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 18.0
+        scrollOffset -= delta
+        clampScroll()
+        needsDisplay = true
+    }
+
+    private static func groupCode(_ code: String) -> String {
+        guard code.count == 6 else { return code }
+        let mid = code.index(code.startIndex, offsetBy: 3)
+        return "\(code[..<mid]) \(code[mid...])"
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let pal = Palette.current
+        pal.bg.setFill()
+        bounds.fill()
+
+        let accs = accountsProvider()
+        if accs.isEmpty {
+            let pStyle = NSMutableParagraphStyle()
+            pStyle.alignment = .center
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 13.5),
+                .foregroundColor: pal.muted,
+                .paragraphStyle: pStyle,
+            ]
+            let lines = ["No accounts yet.", "Add one below."]
+            let lh: CGFloat = 20
+            let y0 = (bounds.height - lh * CGFloat(lines.count)) / 2.0
+            for (i, line) in lines.enumerated() {
+                (line as NSString).draw(
+                    in: NSRect(x: 8, y: y0 + CGFloat(i) * lh, width: bounds.width - 16, height: lh),
+                    withAttributes: attrs
+                )
+            }
+            return
+        }
+
+        let now = Date().timeIntervalSince1970
+        clampScroll()
+
+        let nameStyle = NSMutableParagraphStyle()
+        nameStyle.lineBreakMode = .byTruncatingTail
+        let nameAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .foregroundColor: pal.name,
+            .paragraphStyle: nameStyle,
+        ]
+        let codeAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 25, weight: .bold),
+            .foregroundColor: pal.text,
+        ]
+        let copiedAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
+            .foregroundColor: pal.green,
+        ]
+
+        for (i, acc) in accs.enumerated() {
+            let y = CGFloat(i) * Self.rowH - scrollOffset
+            if y + Self.rowH <= 0 || y >= bounds.height { continue }
+
+            let rowBg = (i == selected) ? pal.sel : (i % 2 == 0 ? pal.bg : pal.rowAlt)
+            rowBg.setFill()
+            NSRect(x: 0, y: y, width: bounds.width, height: Self.rowH).fill()
+
+            (acc.name as NSString).draw(
+                in: NSRect(x: 16, y: y + 8, width: bounds.width - 30, height: 18),
+                withAttributes: nameAttrs
+            )
+
+            let codeStr = acc.secret == nil ? "invalid key" : Self.groupCode(acc.code)
+            (codeStr as NSString).draw(at: NSPoint(x: 14, y: y + 26), withAttributes: codeAttrs)
+
+            if now < acc.copiedUntil {
+                let s = "Copied" as NSString
+                let sz = s.size(withAttributes: copiedAttrs)
+                s.draw(at: NSPoint(x: bounds.width - 14 - sz.width, y: y + 32), withAttributes: copiedAttrs)
+            }
+
+            if i < accs.count - 1 {
+                pal.border.setFill()
+                NSRect(x: 0, y: y + Self.rowH - 1, width: bounds.width, height: 1).fill()
+            }
+        }
+
+        let totalH = CGFloat(accs.count) * Self.rowH
+        if totalH > bounds.height && bounds.height > 0 {
+            let thumbH = max(18, bounds.height * bounds.height / totalH)
+            let maxOff = totalH - bounds.height
+            let thumbY = maxOff > 0 ? scrollOffset * (bounds.height - thumbH) / maxOff : 0
+            pal.border.setFill()
+            NSRect(x: bounds.width - 3, y: thumbY, width: 3, height: thumbH).fill()
+        }
+    }
+}
+
+// MARK: - Countdown Strip with Firework Sparkles
+
+final class CountdownStripView: NSView {
+    static let stripH: CGFloat = 30
+
+    private struct Spark {
+        var x: CGFloat
+        var y: CGFloat
+        var vx: CGFloat
+        var vy: CGFloat
+        var life: Double
+        var maxLife: Double
+        var size: CGFloat
+        var r: CGFloat
+        var g: CGFloat
+        var b: CGFloat
+        var isStar: Bool
+    }
+
+    private var sparks: [Spark] = []
+    private var lastTick: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var lastSec: Int = -1
+
+    override var isFlipped: Bool { true }
+
+    func reset() {
+        lastTick = ProcessInfo.processInfo.systemUptime
+        lastSec = -1
+        sparks.removeAll()
+        needsDisplay = true
+    }
+
+    private func emitBurst(cx: CGFloat, cy: CGFloat, count: Int, accent: NSColor, scale: CGFloat) {
+        let accRGB = accent.usingColorSpace(.sRGB) ?? accent
+        let colors: [(CGFloat, CGFloat, CGFloat)] = [
+            (1.0, 1.0, 1.0),
+            (1.0, 232.0 / 255.0, 120.0 / 255.0),
+            (1.0, 168.0 / 255.0, 55.0 / 255.0),
+            (accRGB.redComponent, accRGB.greenComponent, accRGB.blueComponent),
+        ]
+        for _ in 0..<count {
+            let ang = Double.random(in: 0.05...0.95) * Double.pi
+            let spd = CGFloat(Double.random(in: 18.0...62.0)) * scale
+            let maxLife = Double.random(in: 0.28...0.70)
+            let c = colors[Int.random(in: 0..<colors.count)]
+            sparks.append(Spark(
+                x: cx + CGFloat.random(in: -1.5...1.5),
+                y: cy + CGFloat.random(in: 0...2.5),
+                vx: CGFloat(cos(ang)) * spd * 0.75,
+                vy: CGFloat(sin(ang)) * spd * 0.55,
+                life: maxLife,
+                maxLife: maxLife,
+                size: CGFloat.random(in: 1.4...3.2),
+                r: c.0, g: c.1, b: c.2,
+                isStar: Int.random(in: 0..<3) == 0
+            ))
+        }
+        if sparks.count > 56 {
+            sparks.removeFirst(sparks.count - 56)
+        }
+    }
+
+    func tick() {
+        let w = bounds.width
+        guard w > 0, !isHidden else { return }
+        let nowM = ProcessInfo.processInfo.systemUptime
+        var dt = nowM - lastTick
+        lastTick = nowM
+        if dt <= 0 || dt > 0.2 { dt = 0.045 }
+
+        let now = Date().timeIntervalSince1970
+        let left = 30.0 - now.truncatingRemainder(dividingBy: 30.0)
+        let secs = max(1, min(30, Int(ceil(left))))
+        let pal = Palette.current
+        let accent = left <= 5.0 ? pal.red : pal.blue
+        let tipX = w * CGFloat(left / 30.0)
+
+        var alive: [Spark] = []
+        alive.reserveCapacity(sparks.count)
+        for var sp in sparks {
+            sp.life -= dt
+            if sp.life > 0 && sp.y <= Self.stripH + 8 {
+                sp.vy += 48.0 * CGFloat(dt)
+                sp.x += sp.vx * CGFloat(dt)
+                sp.y += sp.vy * CGFloat(dt)
+                alive.append(sp)
+            }
+        }
+        sparks = alive
+
+        if Int.random(in: 0..<100) < 70 {
+            emitBurst(cx: tipX, cy: 1.5, count: 1, accent: accent, scale: 0.6)
+        }
+        if secs != lastSec {
+            let burst = secs == 30 ? 12 : (secs <= 5 ? 8 : 4)
+            emitBurst(cx: tipX, cy: 1.5, count: burst, accent: accent, scale: secs == 30 ? 1.1 : 0.85)
+            lastSec = secs
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let pal = Palette.current
+        pal.rowAlt.setFill()
+        bounds.fill()
+
+        pal.border.setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+
+        let now = Date().timeIntervalSince1970
+        let left = 30.0 - now.truncatingRemainder(dividingBy: 30.0)
+        let secs = max(1, min(30, Int(ceil(left))))
+        let accent = left <= 5.0 ? pal.red : pal.blue
+
+        let barW = bounds.width * CGFloat(left / 30.0)
+        if barW >= 1 {
+            accent.setFill()
+            NSRect(x: 0, y: 0, width: barW, height: 3).fill()
+        }
+
+        let txt = "\(secs)s" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 18, weight: .bold),
+            .foregroundColor: accent,
+        ]
+        let sz = txt.size(withAttributes: attrs)
+        txt.draw(at: NSPoint(x: (bounds.width - sz.width) / 2.0, y: 6), withAttributes: attrs)
+
+        NSGraphicsContext.saveGraphicsState()
+        bounds.clip()
+        for sp in sparks {
+            let frac = max(0.0, min(1.0, CGFloat(sp.life / sp.maxLife)))
+            let col = NSColor(srgbRed: sp.r, green: sp.g, blue: sp.b, alpha: frac)
+            if sp.isStar {
+                col.setStroke()
+                let r = sp.size * (0.7 + 0.6 * frac)
+                let p = NSBezierPath()
+                p.lineWidth = 1.3
+                p.move(to: NSPoint(x: sp.x - r, y: sp.y))
+                p.line(to: NSPoint(x: sp.x + r, y: sp.y))
+                p.move(to: NSPoint(x: sp.x, y: sp.y - r))
+                p.line(to: NSPoint(x: sp.x, y: sp.y + r))
+                p.stroke()
+            } else {
+                col.setFill()
+                let rad = sp.size * (0.5 + 0.7 * frac) * 0.5
+                NSBezierPath(ovalIn: NSRect(x: sp.x - rad, y: sp.y - rad, width: rad * 2, height: rad * 2)).fill()
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+// MARK: - Key-Handling Floating Panel
+
+final class TotpPanel: NSPanel {
+    var onKeyEvent: ((NSEvent) -> Bool)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, let handler = onKeyEvent, handler(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
+// MARK: - Popup Controller
+
+final class PopupController: NSObject, NSTextFieldDelegate {
+    private static let headerH: CGFloat = 37
+    private static let emptyH: CGFloat = 70
+    private static let footerBaseH: CGFloat = 80
+
+    let panel: TotpPanel
+    private let rootView = FlippedView()
+    private let headerView = FlippedView()
+    private let footerView = FlippedView()
+    private let listView: CodeListView
+    private let countdownView = CountdownStripView()
+    private let btnImport: HeaderActionButton
+    private let btnExport: HeaderActionButton
+    private let btnUpdate: SolidButton
+    private let btnQrScan: QrScanIconButton
+    private let lblStatus: NSTextField
+    private let tbName = NSTextField()
+    private let tbKey = NSTextField()
+    private let btnAdd: SolidButton
+
+    private let accountsProvider: () -> [Account]
+    private let onAccountsChanged: ([Account]) throws -> Void
+    private let onImport: () -> Void
+    private let onExport: () -> Void
+    private let onCameraScan: () -> Void
+    private let onUpdate: () -> Void
+
+    private var timer: Timer?
+    private var clickMonitor: Any?
+    private(set) var lastHideTime: TimeInterval = 0
+    private var hasUpdate = false
+
+    init(
+        accountsProvider: @escaping () -> [Account],
+        onAccountsChanged: @escaping ([Account]) throws -> Void,
+        onImport: @escaping () -> Void,
+        onExport: @escaping () -> Void,
+        onCameraScan: @escaping () -> Void,
+        onUpdate: @escaping () -> Void
+    ) {
+        self.accountsProvider = accountsProvider
+        self.onAccountsChanged = onAccountsChanged
+        self.onImport = onImport
+        self.onExport = onExport
+        self.onCameraScan = onCameraScan
+        self.onUpdate = onUpdate
+
+        let initW = CodeListView.rowW + 2
+        panel = TotpPanel(
+            contentRect: NSRect(x: 0, y: 0, width: initW, height: 200),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.hasShadow = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.isReleasedWhenClosed = false
+
+        var copyClosure: ((Account) -> Void)?
+        listView = CodeListView(accountsProvider: accountsProvider) { acc in
+            copyClosure?(acc)
+        }
+
+        btnImport = HeaderActionButton(kind: .importGlyph, title: "Import", tooltip: "Import accounts (URL or QR code)...", target: nil, action: nil)
+        btnExport = HeaderActionButton(kind: .exportGlyph, title: "Export", tooltip: "Export accounts...", target: nil, action: nil)
+        btnUpdate = SolidButton(title: "Update", target: nil, action: nil)
+        btnQrScan = QrScanIconButton(tooltip: "Scan QR code with camera", target: nil, action: nil)
+        lblStatus = makeLabel("Add account", font: .systemFont(ofSize: 12), color: Palette.current.muted)
+        btnAdd = SolidButton(title: "Add", target: nil, action: nil)
+
+        super.init()
+
+        copyClosure = { [weak self] acc in
+            _ = self?.copyAccount(acc)
+        }
+
+        btnImport.target = self; btnImport.action = #selector(importClicked)
+        btnExport.target = self; btnExport.action = #selector(exportClicked)
+        btnUpdate.target = self; btnUpdate.action = #selector(updateClicked)
+        btnUpdate.toolTip = "Install available update..."
+        btnUpdate.isHidden = true
+        btnQrScan.target = self; btnQrScan.action = #selector(cameraClicked)
+        btnAdd.target = self; btnAdd.action = #selector(addAccount)
+
+        tbName.placeholderString = "Name"
+        tbName.font = .systemFont(ofSize: 12.5)
+        tbName.delegate = self
+
+        tbKey.placeholderString = "Key"
+        tbKey.font = .systemFont(ofSize: 12.5)
+        tbKey.delegate = self
+
+        panel.contentView = rootView
+        rootView.addSubview(headerView)
+        rootView.addSubview(listView)
+        rootView.addSubview(footerView)
+
+        headerView.addSubview(btnUpdate)
+        headerView.addSubview(btnImport)
+        headerView.addSubview(btnExport)
+
+        footerView.addSubview(countdownView)
+        footerView.addSubview(lblStatus)
+        footerView.addSubview(btnQrScan)
+        footerView.addSubview(tbName)
+        footerView.addSubview(tbKey)
+        footerView.addSubview(btnAdd)
+
+        panel.onKeyEvent = { [weak self] event in
+            self?.handleKeyEvent(event) ?? false
+        }
+
+        applyTheme()
+        layoutPopup()
+    }
+
+    var isVisible: Bool {
+        panel.isVisible
+    }
+
+    func applyTheme() {
+        let pal = Palette.current
+        panel.appearance = NSAppearance(named: Settings.dark ? .darkAqua : .aqua)
+        rootView.bgColor = pal.border
+        headerView.bgColor = pal.rowAlt
+        footerView.bgColor = pal.rowAlt
+        btnUpdate.fillColor = pal.blue
+        btnAdd.fillColor = pal.blue
+        lblStatus.textColor = pal.muted
+        tbName.textColor = pal.text
+        tbName.backgroundColor = pal.inputBg
+        tbKey.textColor = pal.text
+        tbKey.backgroundColor = pal.inputBg
+        btnImport.needsDisplay = true
+        btnExport.needsDisplay = true
+        btnQrScan.needsDisplay = true
+        listView.needsDisplay = true
+        countdownView.needsDisplay = true
+        rootView.needsDisplay = true
+    }
+
+    func setUpdateAvailable(_ version: [Int]?) {
+        if let version = version {
+            hasUpdate = true
+            btnUpdate.isHidden = false
+            btnUpdate.toolTip = "Install update \(Updater.formatVersion(version))..."
+        } else {
+            hasUpdate = false
+            btnUpdate.isHidden = true
+        }
+        layoutPopup()
+    }
+
+    private func layoutPopup() {
+        let accs = accountsProvider()
+        let hasAcc = !accs.isEmpty
+        countdownView.isHidden = !hasAcc
+
+        let w = CodeListView.rowW
+        let screenH = (NSScreen.main?.visibleFrame.height ?? 800)
+        let footerH = Self.footerBaseH + (hasAcc ? CountdownStripView.stripH : 0)
+        let rawListH = hasAcc ? CGFloat(accs.count) * CodeListView.rowH : Self.emptyH
+        let maxListH = max(CodeListView.rowH * 2, screenH - footerH - Self.headerH - 28)
+        let listH = min(rawListH, maxListH)
+
+        let totalW = w + 2
+        let totalH = Self.headerH + listH + footerH + 2
+        panel.setContentSize(NSSize(width: totalW, height: totalH))
+        rootView.frame = NSRect(x: 0, y: 0, width: totalW, height: totalH)
+
+        headerView.frame = NSRect(x: 1, y: 1, width: w, height: Self.headerH)
+        let headerDividerTag = 999
+        headerView.viewWithTag(headerDividerTag)?.removeFromSuperview()
+        let hDiv = FlippedView(frame: NSRect(x: 0, y: Self.headerH - 1, width: w, height: 1))
+        hDiv.tag = headerDividerTag
+        hDiv.bgColor = Palette.current.border
+        headerView.addSubview(hDiv)
+
+        btnExport.frame = NSRect(x: w - 8 - 74, y: 5, width: 74, height: 26)
+        btnImport.frame = NSRect(x: w - 8 - 74 - 6 - 74, y: 5, width: 74, height: 26)
+        btnUpdate.frame = NSRect(x: w - 8 - 74 - 6 - 74 - 6 - 68, y: 6, width: 68, height: 24)
+        btnUpdate.isHidden = !hasUpdate
+
+        listView.frame = NSRect(x: 1, y: 1 + Self.headerH, width: w, height: listH)
+
+        let fy = 1 + Self.headerH + listH
+        footerView.frame = NSRect(x: 1, y: fy, width: w, height: footerH)
+
+        var y: CGFloat = 0
+        if hasAcc {
+            countdownView.frame = NSRect(x: 0, y: 0, width: w, height: CountdownStripView.stripH)
+            y = CountdownStripView.stripH
+        } else {
+            let fDivTag = 998
+            footerView.viewWithTag(fDivTag)?.removeFromSuperview()
+            let fDiv = FlippedView(frame: NSRect(x: 0, y: 0, width: w, height: 1))
+            fDiv.tag = fDivTag
+            fDiv.bgColor = Palette.current.border
+            footerView.addSubview(fDiv)
+        }
+        if hasAcc {
+            footerView.viewWithTag(998)?.removeFromSuperview()
+        }
+
+        lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 50, height: 18)
+        btnQrScan.frame = NSRect(x: w - 36, y: y + 6, width: 26, height: 26)
+
+        let addY = y + 38
+        tbName.frame = NSRect(x: 10, y: addY, width: 84, height: 26)
+        tbKey.frame = NSRect(x: 100, y: addY, width: w - 166, height: 26)
+        btnAdd.frame = NSRect(x: w - 58, y: addY, width: 48, height: 26)
+    }
+
+    private func positionPopup(anchorButton: NSStatusBarButton?) {
+        let size = panel.frame.size
+        if let btn = anchorButton, let btnWin = btn.window {
+            let btnFrame = btnWin.convertToScreen(btn.convert(btn.bounds, to: nil))
+            let screen = btnWin.screen ?? NSScreen.main ?? NSScreen.screens.first
+            var x = btnFrame.maxX - size.width
+            var y = btnFrame.minY - size.height - 4
+            if let vf = screen?.visibleFrame {
+                x = max(vf.minX + 6, min(x, vf.maxX - size.width - 6))
+                y = max(vf.minY + 6, min(y, vf.maxY - size.height - 6))
+            }
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+            return
+        }
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let vf = screen.visibleFrame
+            panel.setFrameOrigin(NSPoint(x: vf.maxX - size.width - 10, y: vf.maxY - size.height - 10))
+        }
+    }
+
+    private func updateCodes() {
+        let counter = Int64(floor(Date().timeIntervalSince1970 / 30.0))
+        var changed = false
+        for acc in accountsProvider() {
+            if acc.counter == counter { continue }
+            acc.counter = counter
+            acc.code = Totp.code(secret: acc.secret, counter: counter)
+            changed = true
+        }
+        if changed {
+            listView.needsDisplay = true
+        }
+    }
+
+    private func copyAccount(_ acc: Account) -> Bool {
+        guard !acc.code.isEmpty else { return false }
+        Clipboard.copyText(acc.code)
+        acc.copiedUntil = Date().timeIntervalSince1970 + 1.3
+        listView.needsDisplay = true
+        return true
+    }
+
+    func show(anchorButton: NSStatusBarButton?) {
+        if !panel.isVisible {
+            FocusTracker.capture()
+        }
+        lblStatus.stringValue = "Add account"
+        lblStatus.textColor = Palette.current.muted
+        layoutPopup()
+        updateCodes()
+        countdownView.reset()
+        positionPopup(anchorButton: anchorButton)
+
+        activateApp()
+        panel.makeKeyAndOrderFront(nil)
+
+        let accs = accountsProvider()
+        if accs.isEmpty {
+            panel.makeFirstResponder(tbKey)
+        } else {
+            if listView.selected < 0 || listView.selected >= accs.count {
+                listView.selectRow(0)
+            }
+            panel.makeFirstResponder(listView)
+        }
+
+        if timer == nil {
+            timer = Timer.scheduledTimer(withTimeInterval: 0.045, repeats: true) { [weak self] _ in
+                self?.onTick()
+            }
+        }
+        installClickMonitor()
+    }
+
+    func hide(restoreFocus: Bool = false) {
+        timer?.invalidate()
+        timer = nil
+        removeClickMonitor()
+        if panel.isVisible {
+            panel.orderOut(nil)
+            lastHideTime = ProcessInfo.processInfo.systemUptime
+        }
+        if restoreFocus {
+            FocusTracker.restore()
+        } else {
+            FocusTracker.clear()
+        }
+    }
+
+    func toggle(anchorButton: NSStatusBarButton?) {
+        if panel.isVisible {
+            hide(restoreFocus: true)
+        } else {
+            show(anchorButton: anchorButton)
+        }
+    }
+
+    func refreshAfterImport(added: Int, singleName: String? = nil, anchorButton: NSStatusBarButton?) {
+        let accs = accountsProvider()
+        show(anchorButton: anchorButton)
+        if added > 0 && accs.count >= added {
+            listView.selectRow(accs.count - added)
+        }
+        if added == 1, let name = singleName {
+            lblStatus.stringValue = "Added \(name)"
+        } else {
+            lblStatus.stringValue = "Imported \(added) account(s)"
+        }
+        lblStatus.textColor = Palette.current.green
+    }
+
+    func showStatusMessage(_ msg: String, isError: Bool = false, anchorButton: NSStatusBarButton?) {
+        show(anchorButton: anchorButton)
+        lblStatus.stringValue = msg
+        lblStatus.textColor = isError ? Palette.current.red : Palette.current.green
+    }
+
+    private func onTick() {
+        guard panel.isVisible else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        updateCodes()
+        if !accountsProvider().isEmpty {
+            countdownView.tick()
+        }
+    }
+
+    private func installClickMonitor() {
+        removeClickMonitor()
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self = self, self.panel.isVisible else { return }
+            let mouse = NSEvent.mouseLocation
+            if !self.panel.frame.contains(mouse) {
+                self.hide(restoreFocus: false)
+            }
+        }
+    }
+
+    private func removeClickMonitor() {
+        if let m = clickMonitor {
+            NSEvent.removeMonitor(m)
+            clickMonitor = nil
+        }
+    }
+
+    private func setStatus(_ msg: String, color: NSColor) {
+        lblStatus.stringValue = msg
+        lblStatus.textColor = color
+    }
+
+    @objc private func addAccount() {
+        let name = tbName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Totp.normalize(tbKey.stringValue)
+        let pal = Palette.current
+        if name.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) == nil {
+            setStatus("Name: letters, digits, . _ - only", color: pal.red)
+            return
+        }
+        if !Totp.isValid(key) {
+            setStatus("Key must be base32 (A-Z, 2-7)", color: pal.red)
+            return
+        }
+        var accs = accountsProvider()
+        if Store.has(accs, name: name) {
+            setStatus("'\(name)' already exists", color: pal.red)
+            return
+        }
+        let newAcc = Store.make(name: name, key: key)
+        accs.append(newAcc)
+        do {
+            try onAccountsChanged(accs)
+        } catch {
+            setStatus("Could not save", color: pal.red)
+            return
+        }
+        tbName.stringValue = ""
+        tbKey.stringValue = ""
+        layoutPopup()
+        updateCodes()
+        if accs.count == 1 {
+            countdownView.reset()
+        }
+        listView.selectRow(accs.count - 1)
+        panel.makeFirstResponder(listView)
+        setStatus("Added \(name)", color: pal.green)
+    }
+
+    @objc private func importClicked() {
+        hide(restoreFocus: false)
+        onImport()
+    }
+
+    @objc private func exportClicked() {
+        hide(restoreFocus: false)
+        onExport()
+    }
+
+    @objc private func updateClicked() {
+        hide(restoreFocus: false)
+        onUpdate()
+    }
+
+    @objc private func cameraClicked() {
+        hide(restoreFocus: false)
+        onCameraScan()
+    }
+
+    private func handleKeyEvent(_ event: NSEvent) -> Bool {
+        let fr = panel.firstResponder
+        let inName = (fr === tbName || fr === tbName.currentEditor())
+        let inKey = (fr === tbKey || fr === tbKey.currentEditor())
+        let inInput = inName || inKey
+        let accs = accountsProvider()
+        let n = accs.count
+
+        // Standard Cmd shortcuts inside text fields (for menu-bar LSUIElement app)
+        if inInput && event.modifierFlags.contains(.command),
+           let chars = event.charactersIgnoringModifiers?.lowercased() {
+            switch chars {
+            case "v": NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self); return true
+            case "c": NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self); return true
+            case "x": NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self); return true
+            case "a": NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self); return true
+            case "z": NSApp.sendAction(Selector(("undo:")), to: nil, from: self); return true
+            default: break
+            }
+        }
+
+        switch event.keyCode {
+        case 53: // Escape
+            if inInput {
+                panel.makeFirstResponder(listView)
+            } else {
+                hide(restoreFocus: true)
+            }
+            return true
+        case 125: // Down
+            if !inInput && n > 0 {
+                listView.selectRow((listView.selected + 1) % n)
+                return true
+            }
+        case 126: // Up
+            if inInput {
+                panel.makeFirstResponder(listView)
+                return true
+            } else if n > 0 {
+                listView.selectRow(listView.selected <= 0 ? n - 1 : listView.selected - 1)
+                return true
+            }
+        case 115: // Home
+            if !inInput && n > 0 {
+                listView.selectRow(0)
+                return true
+            }
+        case 119: // End
+            if !inInput && n > 0 {
+                listView.selectRow(n - 1)
+                return true
+            }
+        case 36, 76: // Return / Enter
+            if inName {
+                panel.makeFirstResponder(tbKey)
+                return true
+            }
+            if inKey {
+                addAccount()
+                return true
+            }
+            if listView.selected >= 0 && listView.selected < n {
+                _ = copyAccount(accs[listView.selected])
+                hide(restoreFocus: true)
+                return true
+            }
+        default:
+            break
+        }
+        return false
+    }
+}

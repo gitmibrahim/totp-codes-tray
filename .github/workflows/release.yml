@@ -1,4 +1,4 @@
-name: Build & Release (Windows + Linux)
+name: Build & Release (Windows + Linux + macOS)
 
 on:
   push:
@@ -222,11 +222,60 @@ jobs:
           name: linux-deb
           path: dist/totp-codes-tray_*_all.deb
 
-  # Only runs after BOTH Windows and Linux builds pass.
+  build-macos:
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Download release metadata
+        if: needs.verify.outputs.auto_bump == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: release-meta
+
+      - name: Stamp target version for auto-release build
+        if: needs.verify.outputs.auto_bump == 'true'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          DATE: ${{ needs.verify.outputs.date }}
+        run: |
+          python3 scripts/version.py set "${VERSION}" \
+            --notes-file release-meta/release-notes.md \
+            --date "${DATE}"
+
+      - name: Build universal macOS app & DMG
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY || '-' }}
+        run: bash mac/build-app.sh --arch universal
+
+      - name: Inspect macOS bundle & DMG
+        run: |
+          APP="build/mac/TOTP Codes Tray.app"
+          lipo -info "$APP/Contents/MacOS/TOTP Codes Tray"
+          codesign --verify --deep --strict "$APP"
+          ls -lh dist/TOTPCodesTray.dmg
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/TOTPCodesTray.dmg
+
+  # Only runs after Windows, Linux, AND macOS builds pass.
   # On auto-release (push to master), commits the bumped version files and pushes
-  # the tag atomically, then creates the GitHub Release with both artifacts + checksums.
+  # the tag atomically, then creates the GitHub Release with all artifacts + checksums.
   release:
-    needs: [verify, build-windows, build-linux]
+    needs: [verify, build-windows, build-linux, build-macos]
     if: needs.verify.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -257,7 +306,7 @@ jobs:
             --date "${DATE}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add VERSION TotpTray.cs linux/totp_core.py debian/changelog CHANGELOG.md
+          git add VERSION TotpTray.cs linux/totp_core.py mac/Sources/TotpCore.swift debian/changelog CHANGELOG.md
           git commit -m "chore(release): v${VERSION} [skip ci]"
           git tag "v${VERSION}"
           git push --atomic origin HEAD:master "refs/tags/v${VERSION}"
@@ -268,9 +317,10 @@ jobs:
           mkdir -p out
           cp release-assets/windows-installer/TOTPCodesTraySetup.exe out/
           cp release-assets/linux-deb/totp-codes-tray_*_all.deb out/
+          cp release-assets/macos-dmg/TOTPCodesTray.dmg out/
           (
             cd out
-            sha256sum TOTPCodesTraySetup.exe totp-codes-tray_*_all.deb > SHA256SUMS.txt
+            sha256sum TOTPCodesTraySetup.exe totp-codes-tray_*_all.deb TOTPCodesTray.dmg > SHA256SUMS.txt
           )
           cat out/SHA256SUMS.txt
 
@@ -283,6 +333,7 @@ jobs:
           files: |
             out/TOTPCodesTraySetup.exe
             out/totp-codes-tray_*_all.deb
+            out/TOTPCodesTray.dmg
             out/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

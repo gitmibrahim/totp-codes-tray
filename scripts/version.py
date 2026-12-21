@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-source-of-truth version manager for TOTP Codes Tray (Windows + Linux).
+"""Single-source-of-truth version manager for TOTP Codes Tray (Windows + Linux + macOS).
 
 Uses only the Python standard library.
 
@@ -9,7 +9,7 @@ Commands:
     next {patch|minor|major}   Print the next SemVer without modifying files
     detect-bump [RANGE]        Inspect git commits and print major|minor|patch
     set X.Y.Z [--notes-file F] [--date D]
-                               Sync VERSION, TotpTray.cs, linux/totp_core.py, debian/changelog, CHANGELOG.md
+                               Sync VERSION, TotpTray.cs, linux/totp_core.py, mac/Sources/TotpCore.swift, debian/changelog, CHANGELOG.md
     bump {patch|minor|major} [--notes-file F] [--date D]
                                Increment SemVer and run `set`
     notes [X.Y.Z]              Print the Markdown release notes section from CHANGELOG.md
@@ -32,6 +32,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "VERSION"
 WIN_SRC = ROOT / "TotpTray.cs"
 LINUX_CORE = ROOT / "linux" / "totp_core.py"
+MAC_CORE = ROOT / "mac" / "Sources" / "TotpCore.swift"
 DEB_CHANGELOG = ROOT / "debian" / "changelog"
 CHANGELOG_MD = ROOT / "CHANGELOG.md"
 
@@ -68,6 +69,12 @@ def read_windows_versions() -> Tuple[Optional[str], Optional[str]]:
 def read_linux_version() -> Optional[str]:
     text = LINUX_CORE.read_text(encoding="utf-8")
     m = re.search(r'^APP_VERSION\s*=\s*"([\d.]+)"', text, flags=re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def read_mac_version() -> Optional[str]:
+    text = MAC_CORE.read_text(encoding="utf-8")
+    m = re.search(r'^\s*static\s+let\s+appVersion\s*=\s*"([\d.]+)"', text, flags=re.MULTILINE)
     return m.group(1) if m else None
 
 
@@ -115,6 +122,10 @@ def cmd_check(tag: Optional[str]) -> int:
     if linux_ver != ver:
         errors.append(f"linux/totp_core.py APP_VERSION is '{linux_ver}', expected '{ver}'")
 
+    mac_ver = read_mac_version()
+    if mac_ver != ver:
+        errors.append(f"mac/Sources/TotpCore.swift appVersion is '{mac_ver}', expected '{ver}'")
+
     deb_ver = read_debian_upstream_version()
     if deb_ver != ver:
         errors.append(f"debian/changelog top upstream version is '{deb_ver}', expected '{ver}'")
@@ -137,7 +148,7 @@ def cmd_check(tag: Optional[str]) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"Version check OK: {ver} (Windows {expected_win}, Linux {ver}, Debian {ver}, CHANGELOG present)")
+    print(f"Version check OK: {ver} (Windows {expected_win}, Linux {ver}, macOS {ver}, Debian {ver}, CHANGELOG present)")
     return 0
 
 
@@ -173,6 +184,20 @@ def update_linux_source(ver: str) -> None:
     if n != 1:
         raise RuntimeError("Could not locate APP_VERSION in linux/totp_core.py")
     LINUX_CORE.write_text(new_text, encoding="utf-8")
+
+
+def update_mac_source(ver: str) -> None:
+    text = MAC_CORE.read_text(encoding="utf-8")
+    new_text, n = re.subn(
+        r'^(\s*static\s+let\s+appVersion\s*=\s*")[\d.]+(")',
+        rf"\g<1>{ver}\g<2>",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if n != 1:
+        raise RuntimeError("Could not locate appVersion in mac/Sources/TotpCore.swift")
+    MAC_CORE.write_text(new_text, encoding="utf-8")
 
 
 def promote_changelog_md(ver: str, today: str, fallback_notes: Optional[str] = None) -> str:
@@ -345,6 +370,7 @@ def cmd_set(target: str, notes_file: Optional[str] = None, date_str: Optional[st
     VERSION_FILE.write_text(target + "\n", encoding="utf-8")
     update_windows_source(target)
     update_linux_source(target)
+    update_mac_source(target)
     section = promote_changelog_md(target, today, fallback_notes=fallback_notes)
     bullets = changelog_bullets_for_debian(section, target)
     update_debian_changelog(target, bullets)
@@ -369,7 +395,7 @@ def cmd_notes(version: Optional[str]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Manage versions across Windows and Linux.")
+    parser = argparse.ArgumentParser(description="Manage versions across Windows, Linux, and macOS.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_check = sub.add_parser("check", help="Validate version parity across all files")
