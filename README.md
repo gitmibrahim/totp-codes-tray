@@ -39,6 +39,7 @@ A lightweight system tray app for 2FA (TOTP) codes on **Windows**, **Linux**, an
 - **Fast keyboard workflow**:
   - Customizable global shortcut to toggle the popup (default: **`Win + T`** on Windows, **`Super + T`** on Linux, **`⌃⌘T`** (`Ctrl + Cmd + T`) on macOS — configurable from the tray menu).
   - `Up` / `Down` / `Home` / `End` to select an account.
+  - **Type to focus**: start typing an account name to jump directly to the first matching row (keep typing to narrow, repeat the same letter to cycle through matches, `Backspace` to trim, resets after 1s).
   - **`Enter`** copies the selected code, closes the popup, and returns focus to the previous window so you can paste right away.
   - **`Esc`** closes the popup and restores focus.
 - **Import & quick add accounts**:

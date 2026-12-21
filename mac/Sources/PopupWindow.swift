@@ -171,6 +171,7 @@ final class CodeListView: NSView {
 
     var accountsProvider: () -> [Account]
     var onActivate: (Account) -> Void
+    var onUserClick: (() -> Void)?
     var selected: Int = -1
     var scrollOffset: CGFloat = 0
     private var tracking: NSTrackingArea?
@@ -261,6 +262,7 @@ final class CodeListView: NSView {
         let accs = accountsProvider()
         let idx = Int((p.y + scrollOffset) / Self.rowH)
         if idx >= 0 && idx < accs.count {
+            onUserClick?()
             window?.makeFirstResponder(self)
             selectRow(idx)
             activateSelected()
@@ -550,8 +552,11 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private static let headerH: CGFloat = 37
     private static let emptyH: CGFloat = 70
     private static let footerBaseH: CGFloat = 80
+    private static let typeAheadTimeout: TimeInterval = 1.0
 
     let panel: TotpPanel
+    private var typeAhead: String = ""
+    private var typeAheadTime: TimeInterval = 0
     private let rootView = FlippedView()
     private let headerView = FlippedView()
     private let headerDivider = FlippedView()
@@ -625,6 +630,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
         copyClosure = { [weak self] acc in
             _ = self?.copyAccount(acc)
+        }
+        listView.onUserClick = { [weak self] in
+            self?.resetTypeAhead()
         }
 
         btnImport.target = self; btnImport.action = #selector(importClicked)
@@ -811,6 +819,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         if !panel.isVisible {
             FocusTracker.capture()
         }
+        resetTypeAhead()
         lblStatus.stringValue = "Add account"
         lblStatus.textColor = Palette.current.muted
         layoutPopup()
@@ -840,6 +849,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     }
 
     func hide(restoreFocus: Bool = false) {
+        resetTypeAhead()
         timer?.invalidate()
         timer = nil
         removeClickMonitor()
@@ -974,6 +984,67 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         onCameraScan()
     }
 
+    private func resetTypeAhead() {
+        typeAhead = ""
+        typeAheadTime = 0
+    }
+
+    private func findFirstPrefixMatch(_ prefix: String, in accs: [Account]) -> Int? {
+        for (i, acc) in accs.enumerated() {
+            if acc.name.lowercased().hasPrefix(prefix) {
+                return i
+            }
+        }
+        return nil
+    }
+
+    private func handleTypeAheadChar(_ ch: Character, accs: [Account]) -> Bool {
+        let n = accs.count
+        guard n > 0 else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !typeAhead.isEmpty && (now - typeAheadTime) > Self.typeAheadTimeout {
+            typeAhead = ""
+        }
+        let lowered = String(ch).lowercased()
+        if lowered == " " && typeAhead.isEmpty { return false }
+        typeAheadTime = now
+        let next = typeAhead + lowered
+        if let match = findFirstPrefixMatch(next, in: accs) {
+            typeAhead = next
+            listView.selectRow(match)
+            return true
+        }
+        if next.count >= 2 && lowered.count == 1, let singleChar = lowered.first,
+           next.allSatisfy({ $0 == singleChar }) {
+            let start = (listView.selected >= 0 ? listView.selected + 1 : 0) % n
+            for off in 0..<n {
+                let idx = (start + off) % n
+                if accs[idx].name.lowercased().hasPrefix(lowered) {
+                    typeAhead = lowered
+                    listView.selectRow(idx)
+                    return true
+                }
+            }
+        }
+        typeAhead = next
+        return true
+    }
+
+    private func handleTypeAheadBackspace(accs: [Account]) -> Bool {
+        guard !typeAhead.isEmpty else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if (now - typeAheadTime) > Self.typeAheadTimeout {
+            resetTypeAhead()
+            return false
+        }
+        typeAhead.removeLast()
+        typeAheadTime = now
+        if !typeAhead.isEmpty, let match = findFirstPrefixMatch(typeAhead, in: accs) {
+            listView.selectRow(match)
+        }
+        return true
+    }
+
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
         let fr = panel.firstResponder
         let inName = (fr === tbName || fr === tbName.currentEditor())
@@ -997,32 +1068,44 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
         switch event.keyCode {
         case 53: // Escape
+            resetTypeAhead()
             if inInput {
                 panel.makeFirstResponder(listView)
             } else {
                 hide(restoreFocus: true)
             }
             return true
+        case 48: // Tab
+            if !inInput { resetTypeAhead() }
+        case 51: // Delete / Backspace
+            if !inInput && handleTypeAheadBackspace(accs: accs) {
+                return true
+            }
         case 125: // Down
             if !inInput && n > 0 {
+                resetTypeAhead()
                 listView.selectRow((listView.selected + 1) % n)
                 return true
             }
         case 126: // Up
             if inInput {
+                resetTypeAhead()
                 panel.makeFirstResponder(listView)
                 return true
             } else if n > 0 {
+                resetTypeAhead()
                 listView.selectRow(listView.selected <= 0 ? n - 1 : listView.selected - 1)
                 return true
             }
         case 115: // Home
             if !inInput && n > 0 {
+                resetTypeAhead()
                 listView.selectRow(0)
                 return true
             }
         case 119: // End
             if !inInput && n > 0 {
+                resetTypeAhead()
                 listView.selectRow(n - 1)
                 return true
             }
@@ -1035,13 +1118,23 @@ final class PopupController: NSObject, NSTextFieldDelegate {
                 addAccount()
                 return true
             }
+            resetTypeAhead()
             if listView.selected >= 0 && listView.selected < n {
                 _ = copyAccount(accs[listView.selected])
                 hide(restoreFocus: true)
                 return true
             }
         default:
-            break
+            if !inInput && n > 0 {
+                let disallowed: NSEvent.ModifierFlags = [.control, .option, .command]
+                if event.modifierFlags.intersection(disallowed).isEmpty,
+                   let chars = event.characters, chars.count == 1,
+                   let ch = chars.first, let scalar = ch.unicodeScalars.first,
+                   scalar.value >= 0x20, scalar.value != 0x7F,
+                   !(0xF700...0xF8FF).contains(scalar.value) {
+                    return handleTypeAheadChar(ch, accs: accs)
+                }
+            }
         }
         return false
     }

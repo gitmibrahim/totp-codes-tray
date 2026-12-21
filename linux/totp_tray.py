@@ -372,10 +372,12 @@ class CodeListArea(Gtk.DrawingArea):
         self,
         accounts: List[Account],
         on_activate: Callable[[Account], None],
+        on_user_click: Optional[Callable[[], None]] = None,
     ):
         super().__init__()
         self.accounts = accounts
         self.on_activate = on_activate
+        self.on_user_click = on_user_click
         self.selected = 0 if accounts else -1
         self.scroll_offset = 0
         self.pal = PALETTE_LIGHT
@@ -452,6 +454,8 @@ class CodeListArea(Gtk.DrawingArea):
             return False
         idx = int(event.y + self.scroll_offset) // self.ROW_H
         if 0 <= idx < len(self.accounts):
+            if self.on_user_click is not None:
+                self.on_user_click()
             self.grab_focus()
             self.select_row(idx)
             self.activate_selected()
@@ -843,6 +847,8 @@ class PopupWindow(Gtk.Window):
         self._prev_x11_window = 0
         self._timer_id = 0
         self._has_update = False
+        self._type_ahead = ""
+        self._type_ahead_time = 0.0
 
         self.set_title(APP_NAME)
         self.set_decorated(False)
@@ -903,7 +909,7 @@ class PopupWindow(Gtk.Window):
 
         outer.pack_start(self.header, False, False, 0)
 
-        self.code_list = CodeListArea(accounts, self._copy_account)
+        self.code_list = CodeListArea(accounts, self._copy_account, self._reset_type_ahead)
         outer.pack_start(self.code_list, True, True, 0)
 
         self.footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1098,6 +1104,7 @@ class PopupWindow(Gtk.Window):
     def show_popup(self) -> None:
         if not self.get_visible():
             self._prev_x11_window = X11Focus.get_active_window()
+        self._reset_type_ahead()
         self._set_status("Add account", "totp-muted")
         self._layout_popup()
         self._update_codes()
@@ -1117,6 +1124,7 @@ class PopupWindow(Gtk.Window):
             self._timer_id = GLib.timeout_add(45, self._on_tick)
 
     def hide_popup(self, restore_focus: bool = False) -> None:
+        self._reset_type_ahead()
         if self._timer_id != 0:
             GLib.source_remove(self._timer_id)
             self._timer_id = 0
@@ -1160,6 +1168,61 @@ class PopupWindow(Gtk.Window):
         GLib.timeout_add(80, check)
         return False
 
+    TYPE_AHEAD_TIMEOUT = 1.0
+
+    def _reset_type_ahead(self) -> None:
+        self._type_ahead = ""
+        self._type_ahead_time = 0.0
+
+    def _find_first_prefix_match(self, prefix: str) -> int:
+        for i, acc in enumerate(self.accounts):
+            if acc.name.lower().startswith(prefix):
+                return i
+        return -1
+
+    def _handle_type_ahead_char(self, ch: str) -> bool:
+        n = len(self.accounts)
+        if n == 0:
+            return False
+        now = time.monotonic()
+        if self._type_ahead and (now - self._type_ahead_time) > self.TYPE_AHEAD_TIMEOUT:
+            self._type_ahead = ""
+        c = ch.lower()
+        if c == " " and not self._type_ahead:
+            return False
+        self._type_ahead_time = now
+        nxt = self._type_ahead + c
+        match = self._find_first_prefix_match(nxt)
+        if match >= 0:
+            self._type_ahead = nxt
+            self.code_list.select_row(match)
+            return True
+        if len(nxt) >= 2 and all(x == c for x in nxt):
+            start = (self.code_list.selected + 1 if self.code_list.selected >= 0 else 0) % n
+            for off in range(n):
+                idx = (start + off) % n
+                if self.accounts[idx].name.lower().startswith(c):
+                    self._type_ahead = c
+                    self.code_list.select_row(idx)
+                    return True
+        self._type_ahead = nxt
+        return True
+
+    def _handle_type_ahead_backspace(self) -> bool:
+        if not self._type_ahead:
+            return False
+        now = time.monotonic()
+        if (now - self._type_ahead_time) > self.TYPE_AHEAD_TIMEOUT:
+            self._reset_type_ahead()
+            return False
+        self._type_ahead = self._type_ahead[:-1]
+        self._type_ahead_time = now
+        if self._type_ahead:
+            match = self._find_first_prefix_match(self._type_ahead)
+            if match >= 0:
+                self.code_list.select_row(match)
+        return True
+
     def _on_key_press(self, _widget, event: Gdk.EventKey) -> bool:
         key = event.keyval
         focus = self.get_focus()
@@ -1167,6 +1230,7 @@ class PopupWindow(Gtk.Window):
         in_input = focus in (self.tb_name, self.tb_key)
 
         if key == Gdk.KEY_Escape:
+            self._reset_type_ahead()
             if in_list:
                 self.hide_popup(True)
             else:
@@ -1175,25 +1239,49 @@ class PopupWindow(Gtk.Window):
 
         if in_list:
             n = len(self.accounts)
+            if key == Gdk.KEY_Tab:
+                self._reset_type_ahead()
+                return False
+            if key == Gdk.KEY_BackSpace:
+                if self._handle_type_ahead_backspace():
+                    return True
+                return False
             if key == Gdk.KEY_Down and n > 0:
+                self._reset_type_ahead()
                 self.code_list.select_row((self.code_list.selected + 1) % n)
                 return True
             if key == Gdk.KEY_Up and n > 0:
+                self._reset_type_ahead()
                 self.code_list.select_row(
                     n - 1 if self.code_list.selected <= 0 else self.code_list.selected - 1
                 )
                 return True
             if key == Gdk.KEY_Home and n > 0:
+                self._reset_type_ahead()
                 self.code_list.select_row(0)
                 return True
             if key == Gdk.KEY_End and n > 0:
+                self._reset_type_ahead()
                 self.code_list.select_row(n - 1)
                 return True
             if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                self._reset_type_ahead()
                 if 0 <= self.code_list.selected < n:
                     self._copy_account(self.accounts[self.code_list.selected])
                     self.hide_popup(True)
                 return True
+            disallowed_mods = (
+                Gdk.ModifierType.CONTROL_MASK
+                | Gdk.ModifierType.MOD1_MASK
+                | Gdk.ModifierType.SUPER_MASK
+                | Gdk.ModifierType.META_MASK
+            )
+            if n > 0 and not (event.state & disallowed_mods):
+                cp = Gdk.keyval_to_unicode(key)
+                if cp >= 0x20:
+                    ch = chr(cp)
+                    if ch.isprintable() and self._handle_type_ahead_char(ch):
+                        return True
         elif in_input:
             if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
                 if focus is self.tb_name:

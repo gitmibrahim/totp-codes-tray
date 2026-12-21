@@ -2029,6 +2029,8 @@ class CodeList : Panel
     public int Selected = -1;
     public Palette Pal = Palette.Light;
     public event Action<Account> RowActivated;
+    public event Action<char> KeyCharTyped;
+    public event Action UserClicked;
     int scrollOffset = 0;
 
     public CodeList()
@@ -2095,9 +2097,21 @@ class CodeList : Panel
         if (e.Button != MouseButtons.Left) return;
         int i = (e.Y + scrollOffset) / RowH;
         if (i < 0 || i >= Items.Count) return;
+        if (UserClicked != null) UserClicked();
         Focus();
         SelectRow(i);
         ActivateSelected();
+    }
+
+    protected override void OnKeyPress(KeyPressEventArgs e)
+    {
+        if (KeyCharTyped != null)
+        {
+            KeyCharTyped(e.KeyChar);
+            e.Handled = true;
+            return;
+        }
+        base.OnKeyPress(e);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -2704,9 +2718,12 @@ class PopupForm : Form
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly Win32.LowLevelMouseProc mouseProc;
     IntPtr mouseHook = IntPtr.Zero;
+    const double TypeAheadTimeoutMs = 1000.0;
     Palette pal = Palette.Light;
     IntPtr prevForeground = IntPtr.Zero;
     bool hasUpdate;
+    string typeAhead = "";
+    DateTime typeAheadTime = DateTime.MinValue;
 
     public int LastHideTick;
     public event Action ImportRequested;
@@ -2763,6 +2780,8 @@ class PopupForm : Form
 
         list.Items = accounts;
         list.RowActivated += delegate(Account a) { CopyAccount(a); };
+        list.KeyCharTyped += HandleTypeAheadChar;
+        list.UserClicked += ResetTypeAhead;
         list.TabIndex = 0;
         Controls.Add(list);
 
@@ -3138,6 +3157,7 @@ class PopupForm : Form
             IntPtr fg = Win32.GetForegroundWindow();
             if (fg != IntPtr.Zero && fg != Handle) prevForeground = fg;
         }
+        ResetTypeAhead();
         SetStatus("Add account", false, false);
         LayoutPopup();
         Location = PopupLocation();
@@ -3197,6 +3217,7 @@ class PopupForm : Form
 
     public void HidePopup(bool restoreFocus)
     {
+        ResetTypeAhead();
         StopMouseHook();
         timer.Stop();
         Hide();
@@ -3221,7 +3242,96 @@ class PopupForm : Form
         return c;
     }
 
-    // Keyboard: in the list Up/Down/Home/End move, Enter copies + closes + restores focus, Esc closes + restores focus.
+    void ResetTypeAhead()
+    {
+        typeAhead = "";
+        typeAheadTime = DateTime.MinValue;
+    }
+
+    int FindFirstPrefixMatch(string prefix)
+    {
+        for (int i = 0; i < accounts.Count; i++)
+        {
+            string name = accounts[i].Name;
+            if (name != null && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        return -1;
+    }
+
+    static bool AllSameChar(string s, char ch)
+    {
+        if (s.Length < 2) return false;
+        for (int i = 0; i < s.Length; i++)
+            if (s[i] != ch) return false;
+        return true;
+    }
+
+    void HandleTypeAheadChar(char raw)
+    {
+        if (accounts.Count == 0) return;
+        if ((Control.ModifierKeys & (Keys.Control | Keys.Alt)) != 0) return;
+        if (char.IsControl(raw)) return;
+
+        DateTime now = DateTime.UtcNow;
+        if (typeAhead.Length > 0 && (now - typeAheadTime).TotalMilliseconds > TypeAheadTimeoutMs)
+            typeAhead = "";
+
+        char ch = char.ToLowerInvariant(raw);
+        if (ch == ' ' && typeAhead.Length == 0) return;
+
+        typeAheadTime = now;
+        string next = typeAhead + ch;
+        int match = FindFirstPrefixMatch(next);
+        if (match >= 0)
+        {
+            typeAhead = next;
+            list.SelectRow(match);
+            return;
+        }
+
+        if (AllSameChar(next, ch))
+        {
+            int n = accounts.Count;
+            int start = (list.Selected >= 0 ? list.Selected + 1 : 0) % n;
+            string single = ch.ToString();
+            for (int off = 0; off < n; off++)
+            {
+                int idx = (start + off) % n;
+                string name = accounts[idx].Name;
+                if (name != null && name.StartsWith(single, StringComparison.OrdinalIgnoreCase))
+                {
+                    typeAhead = single;
+                    list.SelectRow(idx);
+                    return;
+                }
+            }
+        }
+
+        typeAhead = next;
+    }
+
+    bool HandleTypeAheadBackspace()
+    {
+        if (typeAhead.Length == 0) return false;
+        DateTime now = DateTime.UtcNow;
+        if ((now - typeAheadTime).TotalMilliseconds > TypeAheadTimeoutMs)
+        {
+            ResetTypeAhead();
+            return false;
+        }
+        typeAhead = typeAhead.Substring(0, typeAhead.Length - 1);
+        typeAheadTime = now;
+        if (typeAhead.Length > 0)
+        {
+            int match = FindFirstPrefixMatch(typeAhead);
+            if (match >= 0) list.SelectRow(match);
+        }
+        return true;
+    }
+
+    // Keyboard: in the list Up/Down/Home/End move, typing focuses a matching account,
+    // Enter copies + closes + restores focus, Esc closes + restores focus.
     // Tab goes to the Name box; in the add form Enter moves on / adds, Esc or Up returns to the list.
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
@@ -3231,25 +3341,37 @@ class PopupForm : Form
 
         if (keyData == Keys.Escape)
         {
+            ResetTypeAhead();
             if (inList) HidePopup(true); else list.Focus();
             return true;
         }
         if (inList)
         {
+            if (keyData == Keys.Back)
+            {
+                if (HandleTypeAheadBackspace()) return true;
+            }
+            if (keyData == Keys.Tab)
+            {
+                ResetTypeAhead();
+            }
             if (keyData == Keys.Down)
             {
+                ResetTypeAhead();
                 if (accounts.Count > 0) list.SelectRow((list.Selected + 1) % accounts.Count);
                 return true;
             }
             if (keyData == Keys.Up)
             {
+                ResetTypeAhead();
                 if (accounts.Count > 0) list.SelectRow(list.Selected <= 0 ? accounts.Count - 1 : list.Selected - 1);
                 return true;
             }
-            if (keyData == Keys.Home) { list.SelectRow(0); return true; }
-            if (keyData == Keys.End) { list.SelectRow(accounts.Count - 1); return true; }
+            if (keyData == Keys.Home) { ResetTypeAhead(); list.SelectRow(0); return true; }
+            if (keyData == Keys.End) { ResetTypeAhead(); list.SelectRow(accounts.Count - 1); return true; }
             if (keyData == Keys.Enter)
             {
+                ResetTypeAhead();
                 if (list.Selected >= 0 && list.Selected < accounts.Count)
                 {
                     CopyAccount(accounts[list.Selected]);
