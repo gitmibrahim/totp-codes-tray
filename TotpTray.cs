@@ -3115,18 +3115,17 @@ class PopupForm : Form
             if (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN ||
                 msg == Win32.WM_MBUTTONDOWN || msg == Win32.WM_XBUTTONDOWN)
             {
-                Win32.MSLLHOOKSTRUCT ms = (Win32.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Win32.MSLLHOOKSTRUCT));
-                if (!Bounds.Contains(ms.pt.x, ms.pt.y))
+                // Compare in logical process coordinates (Cursor.Position) so WH_MOUSE_LL's
+                // physical pixels don't mismatch Form.Bounds on DPI-scaled displays (e.g. 125%/150%).
+                try
                 {
-                    try
+                    BeginInvoke(new MethodInvoker(delegate
                     {
-                        BeginInvoke(new MethodInvoker(delegate
-                        {
-                            if (Visible) HidePopup(false);
-                        }));
-                    }
-                    catch (InvalidOperationException) { }
+                        if (Visible && !Bounds.Contains(Cursor.Position))
+                            HidePopup(false);
+                    }));
                 }
+                catch (InvalidOperationException) { }
             }
         }
         return Win32.CallNextHookEx(mouseHook, nCode, wParam, lParam);
