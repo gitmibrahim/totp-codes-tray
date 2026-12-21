@@ -31,31 +31,31 @@
   <screenshots>
     <screenshot type="default">
       <caption>Popup in light theme with live 30-second countdown bar</caption>
-      <image type="source" width="340" height="356">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/linux/popup-light.png</image>
+      <image type="source" width="280" height="364">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/popup-light.png</image>
     </screenshot>
     <screenshot>
       <caption>Popup in dark theme</caption>
-      <image type="source" width="340" height="356">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/linux/popup-dark.png</image>
+      <image type="source" width="280" height="364">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/popup-dark.png</image>
     </screenshot>
     <screenshot>
       <caption>Copied confirmation after clicking a code or pressing Enter</caption>
-      <image type="source" width="340" height="356">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/linux/popup-copied.png</image>
+      <image type="source" width="280" height="364">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/popup-copied.png</image>
     </screenshot>
     <screenshot>
       <caption>Urgent countdown state with 5 seconds or fewer remaining</caption>
-      <image type="source" width="340" height="356">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/linux/popup-expiring.png</image>
+      <image type="source" width="280" height="364">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/popup-expiring.png</image>
     </screenshot>
     <screenshot>
       <caption>Update available header bar inside the popup</caption>
-      <image type="source" width="340" height="393">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/linux/popup-update-available.png</image>
+      <image type="source" width="280" height="401">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/popup-update-available.png</image>
     </screenshot>
     <screenshot>
       <caption>Import accounts dialog with QR scanning options</caption>
-      <image type="source" width="544" height="398">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/linux/dialog-import.png</image>
+      <image type="source" width="466" height="335">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/dialog-import.png</image>
     </screenshot>
     <screenshot>
       <caption>Export accounts dialog</caption>
-      <image type="source" width="516" height="399">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/linux/dialog-export.png</image>
+      <image type="source" width="466" height="343">https://raw.githubusercontent.com/gitmibrahim/totp-codes-tray/master/docs/screenshots/dialog-export.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />
