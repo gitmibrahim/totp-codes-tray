@@ -90,6 +90,7 @@ SOURCES=(
   "$SRC_DIR/Art.swift"
   "$SRC_DIR/PlatformMac.swift"
   "$SRC_DIR/Dialogs.swift"
+  "$SRC_DIR/PopupWindow.swift"
   "$SRC_DIR/main.swift"
 )
 
