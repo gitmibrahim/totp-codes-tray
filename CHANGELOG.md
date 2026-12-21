@@ -9,6 +9,16 @@ platform-specific entries are prefixed with **Windows** or **Linux**.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
+### Added
+- persistent Import/Export header and quick camera QR scan
+
+### Changed
+- Add Windows and Linux tray icon screenshots [skip release]
+- Consolidate screenshots to single Windows set [skip release]
+- Add Windows and Linux tray screenshots and AppStream metadata [skip release]
+
 ## [1.0.15] - 2026-12-21
 
 ### Changed
