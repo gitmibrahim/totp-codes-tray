@@ -171,11 +171,23 @@ final class OutlineButton: NSButton {
 final class FlippedView: NSView {
     var bgColor: NSColor? { didSet { needsDisplay = true } }
     override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        if #available(macOS 14.0, *) { clipsToBounds = true }
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        if #available(macOS 14.0, *) { clipsToBounds = true }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        if let c = bgColor {
-            c.setFill()
-            dirtyRect.fill()
-        }
+        guard let c = bgColor else { return }
+        let r = dirtyRect.intersection(bounds)
+        guard !r.isNull && !r.isEmpty else { return }
+        c.setFill()
+        r.fill()
     }
 }
 

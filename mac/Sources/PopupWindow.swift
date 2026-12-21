@@ -182,6 +182,7 @@ final class CodeListView: NSView {
         self.accountsProvider = accountsProvider
         self.onActivate = onActivate
         super.init(frame: .zero)
+        if #available(macOS 14.0, *) { clipsToBounds = true }
         let accs = accountsProvider()
         self.selected = accs.isEmpty ? -1 : 0
     }
@@ -388,6 +389,16 @@ final class CountdownStripView: NSView {
     private var lastSec: Int = -1
 
     override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        if #available(macOS 14.0, *) { clipsToBounds = true }
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        if #available(macOS 14.0, *) { clipsToBounds = true }
+    }
 
     func reset() {
         lastTick = ProcessInfo.processInfo.systemUptime
@@ -744,6 +755,14 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         tbName.frame = NSRect(x: 10, y: addY, width: 84, height: 26)
         tbKey.frame = NSRect(x: 100, y: addY, width: w - 166, height: 26)
         btnAdd.frame = NSRect(x: w - 58, y: addY, width: 48, height: 26)
+
+        rootView.needsDisplay = true
+        headerView.needsDisplay = true
+        headerDivider.needsDisplay = true
+        listView.needsDisplay = true
+        footerView.needsDisplay = true
+        footerDivider.needsDisplay = true
+        countdownView.needsDisplay = true
     }
 
     private func positionPopup(anchorButton: NSStatusBarButton?) {
@@ -902,8 +921,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         let name = tbName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = Totp.normalize(tbKey.stringValue)
         let pal = Palette.current
-        if name.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) == nil {
-            setStatus("Name: letters, digits, . _ - only", color: pal.red)
+        if name.range(of: #"^[A-Za-z0-9 ._-]+$"#, options: .regularExpression) == nil {
+            setStatus("Name: letters, digits, spaces, . _ - only", color: pal.red)
             return
         }
         if !Totp.isValid(key) {

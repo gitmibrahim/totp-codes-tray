@@ -3043,7 +3043,7 @@ class PopupForm : Form
     {
         string name = tbName.Text.Trim();
         string key = Totp.Normalize(tbKey.Text);
-        if (!Regex.IsMatch(name, "^[A-Za-z0-9._-]+$")) { SetStatus("Name: letters, digits, . _ - only", true, false); return; }
+        if (!Regex.IsMatch(name, "^[A-Za-z0-9 ._-]+$")) { SetStatus("Name: letters, digits, spaces, . _ - only", true, false); return; }
         if (!Totp.IsValid(key)) { SetStatus("Key must be base32 (A-Z, 2-7)", true, false); return; }
         if (Store.Has(accounts, name)) { SetStatus("'" + name + "' already exists", true, false); return; }
 

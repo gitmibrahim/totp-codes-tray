@@ -1043,8 +1043,8 @@ class PopupWindow(Gtk.Window):
     def _add_account(self) -> None:
         name = self.tb_name.get_text().strip()
         key = Totp.normalize(self.tb_key.get_text())
-        if not re.match(r"^[A-Za-z0-9._-]+$", name):
-            self._set_status("Name: letters, digits, . _ - only", "totp-err")
+        if not re.match(r"^[A-Za-z0-9 ._-]+$", name):
+            self._set_status("Name: letters, digits, spaces, . _ - only", "totp-err")
             return
         if not Totp.is_valid(key):
             self._set_status("Key must be base32 (A-Z, 2-7)", "totp-err")

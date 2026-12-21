@@ -9,6 +9,10 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+### Fixed
+- **macOS**: Prevent `FlippedView.draw(_:)` from filling outside its bounds (fixes header bar, border, and TOTP codes being painted over by the footer background on macOS 14+ where `NSView.clipsToBounds` defaults to `false`). Enable `clipsToBounds` on macOS 14+ for `FlippedView`, `CodeListView`, and `CountdownStripView`, and refresh popup views on relayout.
+- **All**: Allow spaces in manually added account names (`^[A-Za-z0-9 ._-]+$`).
+
 ## [1.2.0] - 2026-12-21
 
 ### Added
