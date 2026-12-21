@@ -203,12 +203,24 @@ def _build_css(pal: Palette) -> bytes:
     box.totp-footer {{
         background-color: {_hex(pal.row_alt)};
     }}
-    box.totp-update-header {{
+    box.totp-header {{
         background-color: {_hex(pal.row_alt)};
         border-bottom: 1px solid {_hex(pal.border)};
     }}
-    label.totp-update-label {{
-        color: {_hex(pal.name)};
+    button.totp-header-btn {{
+        background-image: none;
+        background-color: transparent;
+        border: none;
+        border-radius: 2px;
+        padding: 0 7px;
+        min-height: 26px;
+        box-shadow: none;
+    }}
+    button.totp-header-btn:hover {{
+        background-color: {_hex(pal.sel)};
+    }}
+    label.totp-header-btn-lbl {{
+        color: {_hex(pal.blue)};
         font-weight: 600;
         font-size: 12px;
     }}
@@ -683,65 +695,120 @@ class CountdownStrip(Gtk.DrawingArea):
         return True
 
 
-def _make_import_icon_button(pal_getter: Callable[[], Palette], tooltip: str, on_click) -> Gtk.Button:
+def _draw_import_glyph(cr: cairo.Context, cx: float, cy: float, color: Tuple[float, float, float]) -> None:
+    cr.set_source_rgb(*color)
+    cr.set_line_width(1.5)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.move_to(cx, cy - 5)
+    cr.line_to(cx, cy + 2)
+    cr.move_to(cx - 3, cy - 1)
+    cr.line_to(cx, cy + 2)
+    cr.line_to(cx + 3, cy - 1)
+    cr.move_to(cx - 5, cy + 2)
+    cr.line_to(cx - 5, cy + 5)
+    cr.line_to(cx + 5, cy + 5)
+    cr.line_to(cx + 5, cy + 2)
+    cr.stroke()
+
+
+def _draw_export_glyph(cr: cairo.Context, cx: float, cy: float, color: Tuple[float, float, float]) -> None:
+    cr.set_source_rgb(*color)
+    cr.set_line_width(1.5)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.move_to(cx - 1, cy - 4)
+    cr.line_to(cx - 5, cy - 4)
+    cr.line_to(cx - 5, cy + 5)
+    cr.line_to(cx + 4, cy + 5)
+    cr.line_to(cx + 4, cy + 1)
+    cr.move_to(cx - 1, cy + 1)
+    cr.line_to(cx + 5, cy - 5)
+    cr.move_to(cx + 1, cy - 5)
+    cr.line_to(cx + 5, cy - 5)
+    cr.line_to(cx + 5, cy - 1)
+    cr.stroke()
+
+
+def _make_header_action_button(
+    pal_getter: Callable[[], Palette],
+    label: str,
+    draw_glyph: Callable[[cairo.Context, float, float, Tuple[float, float, float]], None],
+    tooltip: str,
+    on_click,
+) -> Tuple[Gtk.Button, Gtk.DrawingArea]:
     btn = Gtk.Button()
-    btn.get_style_context().add_class("totp-icon-btn")
+    btn.get_style_context().add_class("totp-header-btn")
     btn.set_tooltip_text(tooltip)
     btn.set_can_focus(False)
+    btn.set_valign(Gtk.Align.CENTER)
+    btn.set_size_request(74, 26)
+
+    inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+    inner.set_halign(Gtk.Align.CENTER)
+    inner.set_valign(Gtk.Align.CENTER)
+
     da = Gtk.DrawingArea()
-    da.set_size_request(24, 22)
+    da.set_size_request(14, 14)
 
     def draw(_w, cr: cairo.Context) -> bool:
         cx = da.get_allocated_width() / 2.0
         cy = da.get_allocated_height() / 2.0
-        cr.set_source_rgb(*pal_getter().blue)
-        cr.set_line_width(1.6)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        cr.move_to(cx, cy - 6)
-        cr.line_to(cx, cy + 2)
-        cr.move_to(cx - 3, cy - 1)
-        cr.line_to(cx, cy + 2)
-        cr.line_to(cx + 3, cy - 1)
-        cr.move_to(cx - 6, cy + 2)
-        cr.line_to(cx - 6, cy + 6)
-        cr.line_to(cx + 6, cy + 6)
-        cr.line_to(cx + 6, cy + 2)
-        cr.stroke()
+        draw_glyph(cr, cx, cy, pal_getter().blue)
         return True
 
     da.connect("draw", draw)
-    btn.add(da)
+    inner.pack_start(da, False, False, 0)
+
+    lbl = Gtk.Label(label=label)
+    lbl.get_style_context().add_class("totp-header-btn-lbl")
+    inner.pack_start(lbl, False, False, 0)
+
+    btn.add(inner)
     btn.connect("clicked", lambda _b: on_click())
-    return btn
+    return btn, da
 
 
-def _make_export_icon_button(pal_getter: Callable[[], Palette], tooltip: str, on_click) -> Gtk.Button:
+def _make_qr_scan_icon_button(pal_getter: Callable[[], Palette], tooltip: str, on_click) -> Gtk.Button:
     btn = Gtk.Button()
     btn.get_style_context().add_class("totp-icon-btn")
     btn.set_tooltip_text(tooltip)
     btn.set_can_focus(False)
+    btn.set_size_request(26, 26)
     da = Gtk.DrawingArea()
-    da.set_size_request(24, 22)
+    da.set_size_request(26, 26)
 
     def draw(_w, cr: cairo.Context) -> bool:
         cx = da.get_allocated_width() / 2.0
         cy = da.get_allocated_height() / 2.0
-        cr.set_source_rgb(*pal_getter().blue)
+        color = pal_getter().blue
+        cr.set_source_rgb(*color)
         cr.set_line_width(1.6)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        cr.move_to(cx - 1, cy - 5)
-        cr.line_to(cx - 6, cy - 5)
-        cr.line_to(cx - 6, cy + 6)
-        cr.line_to(cx + 5, cy + 6)
-        cr.line_to(cx + 5, cy + 1)
-        cr.move_to(cx - 1, cy + 1)
-        cr.line_to(cx + 6, cy - 6)
-        cr.move_to(cx + 1, cy - 6)
-        cr.line_to(cx + 6, cy - 6)
-        cr.line_to(cx + 6, cy - 1)
+        o = 8.0
+        arm = 4.0
+        # Corner viewfinder brackets
+        cr.move_to(cx - o, cy - o + arm)
+        cr.line_to(cx - o, cy - o)
+        cr.line_to(cx - o + arm, cy - o)
+        cr.move_to(cx + o - arm, cy - o)
+        cr.line_to(cx + o, cy - o)
+        cr.line_to(cx + o, cy - o + arm)
+        cr.move_to(cx - o, cy + o - arm)
+        cr.line_to(cx - o, cy + o)
+        cr.line_to(cx - o + arm, cy + o)
+        cr.move_to(cx + o - arm, cy + o)
+        cr.line_to(cx + o, cy + o)
+        cr.line_to(cx + o, cy + o - arm)
         cr.stroke()
+        # Mini QR finder squares + data modules
+        cr.rectangle(cx - 5, cy - 5, 4, 4)
+        cr.rectangle(cx + 1, cy - 5, 4, 4)
+        cr.rectangle(cx - 5, cy + 1, 4, 4)
+        cr.rectangle(cx + 1, cy + 1, 2, 2)
+        cr.rectangle(cx + 3, cy + 3, 2, 2)
+        cr.fill()
         return True
 
     da.connect("draw", draw)
@@ -762,12 +829,14 @@ class PopupWindow(Gtk.Window):
         accounts: List[Account],
         on_import: Callable[[], None],
         on_export: Callable[[], None],
+        on_camera_scan: Callable[[], None],
         on_update: Callable[[], None],
     ):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.accounts = accounts
         self.on_import = on_import
         self.on_export = on_export
+        self.on_camera_scan = on_camera_scan
         self.on_update = on_update
         self.pal = current_palette()
         self.last_hide_time = 0.0
@@ -792,32 +861,47 @@ class PopupWindow(Gtk.Window):
         outer.set_margin_end(1)
         self.add(outer)
 
-        # Top header bar shown only when an update is available
-        self.update_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.update_header.get_style_context().add_class("totp-update-header")
-        self.update_header.set_no_show_all(True)
+        # Persistent top header bar: right-aligned Import & Export, with Update prepended to their left
+        self.header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.header.get_style_context().add_class("totp-header")
+        self.header.set_size_request(-1, self.HEADER_H)
 
-        self.lbl_update = Gtk.Label(label="Update available")
-        self.lbl_update.set_xalign(0.0)
-        self.lbl_update.set_ellipsize(Pango.EllipsizeMode.END)
-        self.lbl_update.set_margin_start(10)
-        self.lbl_update.set_margin_top(6)
-        self.lbl_update.set_margin_bottom(6)
-        self.lbl_update.get_style_context().add_class("totp-update-label")
-        self.update_header.pack_start(self.lbl_update, True, True, 0)
+        self.btn_export, self._da_export = _make_header_action_button(
+            lambda: self.pal,
+            "Export",
+            _draw_export_glyph,
+            "Export accounts...",
+            lambda: (self.hide_popup(False), self.on_export()),
+        )
+        self.btn_export.set_margin_end(8)
+        self.btn_export.set_margin_top(5)
+        self.btn_export.set_margin_bottom(5)
+        self.header.pack_end(self.btn_export, False, False, 0)
+
+        self.btn_import, self._da_import = _make_header_action_button(
+            lambda: self.pal,
+            "Import",
+            _draw_import_glyph,
+            "Import accounts (URL or QR code)...",
+            lambda: (self.hide_popup(False), self.on_import()),
+        )
+        self.btn_import.set_margin_top(5)
+        self.btn_import.set_margin_bottom(5)
+        self.header.pack_end(self.btn_import, False, False, 0)
 
         self.btn_update = Gtk.Button(label="Update")
         self.btn_update.get_style_context().add_class("totp-update")
         self.btn_update.set_can_focus(False)
         self.btn_update.set_valign(Gtk.Align.CENTER)
-        self.btn_update.set_size_request(58, 24)
-        self.btn_update.set_margin_end(10)
+        self.btn_update.set_size_request(68, 24)
         self.btn_update.set_margin_top(6)
         self.btn_update.set_margin_bottom(6)
         self.btn_update.set_tooltip_text("Install available update...")
+        self.btn_update.set_no_show_all(True)
         self.btn_update.connect("clicked", lambda _b: (self.hide_popup(False), self.on_update()))
-        self.update_header.pack_start(self.btn_update, False, False, 0)
-        outer.pack_start(self.update_header, False, False, 0)
+        self.header.pack_end(self.btn_update, False, False, 0)
+
+        outer.pack_start(self.header, False, False, 0)
 
         self.code_list = CodeListArea(accounts, self._copy_account)
         outer.pack_start(self.code_list, True, True, 0)
@@ -829,12 +913,12 @@ class PopupWindow(Gtk.Window):
         self.countdown = CountdownStrip()
         self.footer.pack_start(self.countdown, False, False, 0)
 
-        # Status + action icon row
+        # Status + quick QR camera scan button row
         top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         top_row.set_margin_top(6)
         top_row.set_margin_bottom(4)
         top_row.set_margin_start(10)
-        top_row.set_margin_end(8)
+        top_row.set_margin_end(10)
         self.footer.pack_start(top_row, False, False, 0)
 
         self.lbl_status = Gtk.Label(label="Add account")
@@ -843,19 +927,12 @@ class PopupWindow(Gtk.Window):
         set_status_class(self.lbl_status, "totp-muted")
         top_row.pack_start(self.lbl_status, True, True, 0)
 
-        self.btn_import = _make_import_icon_button(
+        self.btn_qr_scan = _make_qr_scan_icon_button(
             lambda: self.pal,
-            "Import accounts (URL or QR code)...",
-            lambda: (self.hide_popup(False), self.on_import()),
+            "Scan QR code with camera",
+            lambda: (self.hide_popup(False), self.on_camera_scan()),
         )
-        top_row.pack_start(self.btn_import, False, False, 0)
-
-        self.btn_export = _make_export_icon_button(
-            lambda: self.pal,
-            "Export accounts...",
-            lambda: (self.hide_popup(False), self.on_export()),
-        )
-        top_row.pack_start(self.btn_export, False, False, 0)
+        top_row.pack_start(self.btn_qr_scan, False, False, 0)
 
         # Inline Add account row
         add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -897,8 +974,9 @@ class PopupWindow(Gtk.Window):
         self.code_list.pal = self.pal
         self.countdown.pal = self.pal
         self._set_status("Add account", "totp-muted")
-        self.btn_import.queue_draw()
-        self.btn_export.queue_draw()
+        self._da_import.queue_draw()
+        self._da_export.queue_draw()
+        self.btn_qr_scan.queue_draw()
         self.code_list.queue_draw()
         self.countdown.queue_draw()
 
@@ -924,7 +1002,7 @@ class PopupWindow(Gtk.Window):
     def _layout_popup(self) -> None:
         has_acc = bool(self.accounts)
         self.countdown.set_visible(has_acc)
-        header_h = self.HEADER_H if self._has_update else 0
+        header_h = self.HEADER_H
         wa = self._monitor_workarea()
         footer_h = 84 + (CountdownStrip.STRIP_H if has_acc else 0)
         raw_h = len(self.accounts) * CodeListArea.ROW_H if has_acc else self.EMPTY_H
@@ -999,14 +1077,11 @@ class PopupWindow(Gtk.Window):
         if version:
             ver = Updater.format_version(version)
             self._has_update = True
-            self.lbl_update.set_text(f"Update {ver} available")
             self.btn_update.set_tooltip_text(f"Install update {ver}...")
-            self.lbl_update.show()
             self.btn_update.show()
-            self.update_header.show()
         else:
             self._has_update = False
-            self.update_header.hide()
+            self.btn_update.hide()
         self._layout_popup()
         if self.get_visible():
             self._position_popup()
@@ -1063,6 +1138,17 @@ class PopupWindow(Gtk.Window):
         if added > 0 and len(self.accounts) >= added:
             self.code_list.select_row(len(self.accounts) - added)
         self._set_status(f"Imported {added} account(s)", "totp-ok")
+
+    def refresh_after_quick_scan(self, added: int, single_name: Optional[str] = None) -> None:
+        self.show_popup()
+        if added > 0 and len(self.accounts) >= added:
+            self.code_list.select_row(len(self.accounts) - added)
+        msg = f"Added {single_name}" if (added == 1 and single_name) else f"Imported {added} account(s)"
+        self._set_status(msg, "totp-ok")
+
+    def show_status_message(self, msg: str, is_error: bool = False) -> None:
+        self.show_popup()
+        self._set_status(msg, "totp-err" if is_error else "totp-ok")
 
     def _on_focus_out(self, _widget, _event) -> bool:
         # Defer slightly so focus moving between child widgets doesn't hide the popup
@@ -1296,7 +1382,7 @@ class AntiGlareWindow(Gtk.Window):
 
 
 class CameraQrDialog(Gtk.Dialog):
-    def __init__(self, parent: Gtk.Window):
+    def __init__(self, parent: Optional[Gtk.Window]):
         super().__init__(
             title="Scan QR Code with Camera",
             transient_for=parent,
@@ -2338,6 +2424,7 @@ class TrayApp:
         self._checking_update = False
         self._syncing_menu = False
         self._active_import: Optional[ImportDialog] = None
+        self._active_camera: Optional[CameraQrDialog] = None
         self._active_export: Optional[ExportDialog] = None
         self._active_shortcut: Optional[ShortcutDialog] = None
         self._active_update: Optional[UpdateDialog] = None
@@ -2350,6 +2437,7 @@ class TrayApp:
             self.accounts,
             on_import=self.open_import_dialog,
             on_export=self.open_export_dialog,
+            on_camera_scan=self.open_quick_camera_scan,
             on_update=lambda: self.available_update
             and self.open_update_dialog(self.available_update),
         )
@@ -2671,6 +2759,38 @@ class TrayApp:
         self._active_import = None
         if res == Gtk.ResponseType.OK and added > 0:
             self.popup.refresh_after_import(added)
+
+    def open_quick_camera_scan(self) -> None:
+        if self._active_camera is not None:
+            self._active_camera.present()
+            return
+        dlg = CameraQrDialog(None)
+        self._active_camera = dlg
+        res = dlg.run()
+        scanned = dlg.scanned_text
+        dlg.destroy()
+        self._active_camera = None
+        if res != Gtk.ResponseType.OK or not scanned:
+            self.popup.show_popup()
+            return
+        batch = OtpImport.parse_text(scanned, self.accounts)
+        if batch.ready:
+            added = len(batch.ready)
+            self.accounts.extend(batch.ready)
+            try:
+                Store.save(self.accounts)
+            except OSError:
+                del self.accounts[-added:]
+                self.popup.show_status_message("Could not save account", is_error=True)
+                return
+            single_name = batch.ready[0].name if added == 1 else None
+            self.popup.refresh_after_quick_scan(added, single_name)
+        elif batch.urls_found == 0:
+            self.popup.show_status_message("QR is not an otpauth link", is_error=True)
+        elif batch.duplicates > 0:
+            self.popup.show_status_message("Account already exists", is_error=True)
+        else:
+            self.popup.show_status_message("Invalid or unsupported QR code", is_error=True)
 
     def open_export_dialog(self) -> None:
         if self._active_export is not None:

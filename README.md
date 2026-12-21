@@ -40,15 +40,15 @@ A lightweight system tray app for 2FA (TOTP) codes on **Windows** and **Linux**:
   - `Up` / `Down` / `Home` / `End` to select an account.
   - **`Enter`** copies the selected code, closes the popup, and returns focus to the previous window so you can paste right away.
   - **`Esc`** closes the popup and restores focus.
-- **Import accounts**:
-  - Add single accounts manually with Name + Base32 key.
-  - Bulk import from `otpauth-migration://offline?data=...` (Google Authenticator) or `otpauth://totp/...` links.
+- **Import & quick add accounts**:
+  - Add single accounts manually with Name + Base32 key, or click the QR scan icon next to **Add account** to open the camera directly.
+  - Click **Import** in the header to bulk import from `otpauth-migration://offline?data=...` (Google Authenticator) or `otpauth://totp/...` links.
   - Built-in **QR code scanner** (pure C#, zero dependencies):
     - **Scan screen** (drag-to-select overlay across monitors)
     - **Open camera** (live DirectShow webcam scanner with a large 16:9 preview, **Mirror** toggle, **Anti-glare** blackout backdrop, and glare-resistant decoding)
     - **Image file...** (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.gif`)
     - **Paste image** (or press `Ctrl + V` with an image on the clipboard)
-- **Export accounts** (45° arrow button in the popup footer or tray menu):
+- **Export accounts** (**Export** button in the popup header or tray menu):
   - Export as a Google Authenticator migration link (`otpauth-migration://`) or standard `otpauth://totp/...` links (one per line).
   - Copy to clipboard or save to a text file.
 - **Local encrypted storage**:

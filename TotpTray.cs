@@ -2689,14 +2689,14 @@ class PopupForm : Form
     static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
 
     readonly List<Account> accounts;
-    readonly Panel updateHeader = new Panel();
-    readonly Label lblUpdate = new Label();
+    readonly Panel header = new Panel();
     readonly CodeList list = new CodeList();
     readonly CountdownFooterPanel footer = new CountdownFooterPanel();
     readonly Label status = new Label();
     readonly TextBox tbName = new TextBox();
     readonly TextBox tbKey = new TextBox();
     readonly Button btnAdd = new Button();
+    readonly Button btnQrScan = new Button();
     readonly Button btnImport = new Button();
     readonly Button btnExport = new Button();
     readonly Button btnUpdate = new Button();
@@ -2711,6 +2711,7 @@ class PopupForm : Form
     public int LastHideTick;
     public event Action ImportRequested;
     public event Action ExportRequested;
+    public event Action CameraScanRequested;
     public event Action UpdateRequested;
     public event Action HotKeyPressed;
 
@@ -2726,14 +2727,7 @@ class PopupForm : Form
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
 
-        updateHeader.Visible = false;
-        Controls.Add(updateHeader);
-
-        lblUpdate.AutoSize = false;
-        lblUpdate.Font = Fonts.Small;
-        lblUpdate.TextAlign = ContentAlignment.MiddleLeft;
-        lblUpdate.Text = "Update available";
-        updateHeader.Controls.Add(lblUpdate);
+        Controls.Add(header);
 
         btnUpdate.Text = "Update";
         btnUpdate.Font = Fonts.Small;
@@ -2742,9 +2736,30 @@ class PopupForm : Form
         btnUpdate.ForeColor = Color.White;
         btnUpdate.Cursor = Cursors.Hand;
         btnUpdate.TabStop = false;
+        btnUpdate.Visible = false;
         btnUpdate.Click += delegate { HidePopup(false); if (UpdateRequested != null) UpdateRequested(); };
-        updateHeader.Controls.Add(btnUpdate);
+        header.Controls.Add(btnUpdate);
         tip.SetToolTip(btnUpdate, "Install available update...");
+
+        btnImport.Text = "";
+        btnImport.FlatStyle = FlatStyle.Flat;
+        btnImport.FlatAppearance.BorderSize = 0;
+        btnImport.Cursor = Cursors.Hand;
+        btnImport.TabStop = false;
+        btnImport.Paint += PaintImportButton;
+        btnImport.Click += delegate { HidePopup(false); if (ImportRequested != null) ImportRequested(); };
+        header.Controls.Add(btnImport);
+        tip.SetToolTip(btnImport, "Import accounts (URL or QR code)...");
+
+        btnExport.Text = "";
+        btnExport.FlatStyle = FlatStyle.Flat;
+        btnExport.FlatAppearance.BorderSize = 0;
+        btnExport.Cursor = Cursors.Hand;
+        btnExport.TabStop = false;
+        btnExport.Paint += PaintExportButton;
+        btnExport.Click += delegate { HidePopup(false); if (ExportRequested != null) ExportRequested(); };
+        header.Controls.Add(btnExport);
+        tip.SetToolTip(btnExport, "Export accounts...");
 
         list.Items = accounts;
         list.RowActivated += delegate(Account a) { CopyAccount(a); };
@@ -2756,30 +2771,19 @@ class PopupForm : Form
 
         status.AutoSize = false;
         status.Font = Fonts.Small;
-        status.SetBounds(10, 10, CodeList.RowW - 74, 20);
+        status.SetBounds(10, 10, CodeList.RowW - 48, 20);
         footer.Controls.Add(status);
 
-        btnImport.Text = "";
-        btnImport.FlatStyle = FlatStyle.Flat;
-        btnImport.FlatAppearance.BorderSize = 0;
-        btnImport.Cursor = Cursors.Hand;
-        btnImport.TabStop = false;
-        btnImport.SetBounds(CodeList.RowW - 60, 8, 24, 22);
-        btnImport.Paint += PaintImportIcon;
-        btnImport.Click += delegate { HidePopup(false); if (ImportRequested != null) ImportRequested(); };
-        footer.Controls.Add(btnImport);
-        tip.SetToolTip(btnImport, "Import accounts (URL or QR code)...");
-
-        btnExport.Text = "";
-        btnExport.FlatStyle = FlatStyle.Flat;
-        btnExport.FlatAppearance.BorderSize = 0;
-        btnExport.Cursor = Cursors.Hand;
-        btnExport.TabStop = false;
-        btnExport.SetBounds(CodeList.RowW - 34, 8, 24, 22);
-        btnExport.Paint += PaintExportIcon;
-        btnExport.Click += delegate { HidePopup(false); if (ExportRequested != null) ExportRequested(); };
-        footer.Controls.Add(btnExport);
-        tip.SetToolTip(btnExport, "Export accounts...");
+        btnQrScan.Text = "";
+        btnQrScan.FlatStyle = FlatStyle.Flat;
+        btnQrScan.FlatAppearance.BorderSize = 0;
+        btnQrScan.Cursor = Cursors.Hand;
+        btnQrScan.TabStop = false;
+        btnQrScan.SetBounds(CodeList.RowW - 36, 6, 26, 26);
+        btnQrScan.Paint += PaintQrScanIcon;
+        btnQrScan.Click += delegate { HidePopup(false); if (CameraScanRequested != null) CameraScanRequested(); };
+        footer.Controls.Add(btnQrScan);
+        tip.SetToolTip(btnQrScan, "Scan QR code with camera");
 
         ConfigureInput(tbName, "Name", 10, 88, 0);
         ConfigureInput(tbKey, "Key", 104, 110, 1);
@@ -2855,8 +2859,12 @@ class PopupForm : Form
         btnExport.FlatAppearance.MouseDownBackColor = pal.Sel;
         btnExport.ForeColor = pal.Blue;
         btnExport.Invalidate();
-        updateHeader.BackColor = pal.RowAlt;
-        lblUpdate.ForeColor = pal.Name;
+        btnQrScan.BackColor = pal.RowAlt;
+        btnQrScan.FlatAppearance.MouseOverBackColor = pal.Sel;
+        btnQrScan.FlatAppearance.MouseDownBackColor = pal.Sel;
+        btnQrScan.ForeColor = pal.Blue;
+        btnQrScan.Invalidate();
+        header.BackColor = pal.RowAlt;
         btnUpdate.BackColor = pal.Blue;
         btnUpdate.ForeColor = Color.White;
         btnUpdate.Invalidate();
@@ -2867,19 +2875,22 @@ class PopupForm : Form
         list.Invalidate();
     }
 
-    void PaintImportIcon(object sender, PaintEventArgs e)
+    static readonly TextFormatFlags HeaderBtnFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+        TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+
+    void PaintImportButton(object sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        int cx = btnImport.Width / 2;
+        int cx = 14;
         int cy = btnImport.Height / 2;
-        using (Pen p = new Pen(pal.Blue, 1.6f))
+        using (Pen p = new Pen(pal.Blue, 1.5f))
         {
             p.StartCap = LineCap.Round;
             p.EndCap = LineCap.Round;
             p.LineJoin = LineJoin.Round;
             // Downward arrow
-            g.DrawLine(p, cx, cy - 6, cx, cy + 2);
+            g.DrawLine(p, cx, cy - 5, cx, cy + 2);
             g.DrawLines(p, new Point[] {
                 new Point(cx - 3, cy - 1),
                 new Point(cx, cy + 2),
@@ -2887,41 +2898,83 @@ class PopupForm : Form
             });
             // Tray bracket
             g.DrawLines(p, new Point[] {
-                new Point(cx - 6, cy + 2),
-                new Point(cx - 6, cy + 6),
-                new Point(cx + 6, cy + 6),
-                new Point(cx + 6, cy + 2)
+                new Point(cx - 5, cy + 2),
+                new Point(cx - 5, cy + 5),
+                new Point(cx + 5, cy + 5),
+                new Point(cx + 5, cy + 2)
             });
         }
+        TextRenderer.DrawText(g, "Import", Fonts.Small,
+            new Rectangle(25, 0, btnImport.Width - 27, btnImport.Height), pal.Blue, HeaderBtnFlags);
     }
 
     // Export icon: crisp 45-degree up-right pointing arrow emerging from an open box
-    void PaintExportIcon(object sender, PaintEventArgs e)
+    void PaintExportButton(object sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        int cx = btnExport.Width / 2;
+        int cx = 14;
         int cy = btnExport.Height / 2;
-        using (Pen p = new Pen(pal.Blue, 1.6f))
+        using (Pen p = new Pen(pal.Blue, 1.5f))
         {
             p.StartCap = LineCap.Round;
             p.EndCap = LineCap.Round;
             p.LineJoin = LineJoin.Round;
             // Open box (top-right corner open)
             g.DrawLines(p, new Point[] {
-                new Point(cx - 1, cy - 5),
-                new Point(cx - 6, cy - 5),
-                new Point(cx - 6, cy + 6),
-                new Point(cx + 5, cy + 6),
-                new Point(cx + 5, cy + 1)
+                new Point(cx - 1, cy - 4),
+                new Point(cx - 5, cy - 4),
+                new Point(cx - 5, cy + 5),
+                new Point(cx + 4, cy + 5),
+                new Point(cx + 4, cy + 1)
             });
             // 45-degree arrow pointing up-right
-            g.DrawLine(p, cx - 1, cy + 1, cx + 6, cy - 6);
+            g.DrawLine(p, cx - 1, cy + 1, cx + 5, cy - 5);
             g.DrawLines(p, new Point[] {
-                new Point(cx + 1, cy - 6),
-                new Point(cx + 6, cy - 6),
-                new Point(cx + 6, cy - 1)
+                new Point(cx + 1, cy - 5),
+                new Point(cx + 5, cy - 5),
+                new Point(cx + 5, cy - 1)
             });
+        }
+        TextRenderer.DrawText(g, "Export", Fonts.Small,
+            new Rectangle(25, 0, btnExport.Width - 27, btnExport.Height), pal.Blue, HeaderBtnFlags);
+    }
+
+    // Quick QR camera scan icon: viewfinder corner brackets with miniature QR finder squares
+    void PaintQrScanIcon(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int cx = btnQrScan.Width / 2;
+        int cy = btnQrScan.Height / 2;
+        using (Pen p = new Pen(pal.Blue, 1.6f))
+        {
+            p.StartCap = LineCap.Round;
+            p.EndCap = LineCap.Round;
+            p.LineJoin = LineJoin.Round;
+            int o = 8;
+            int arm = 4;
+            // Top-left bracket
+            g.DrawLines(p, new Point[] { new Point(cx - o, cy - o + arm), new Point(cx - o, cy - o), new Point(cx - o + arm, cy - o) });
+            // Top-right bracket
+            g.DrawLines(p, new Point[] { new Point(cx + o - arm, cy - o), new Point(cx + o, cy - o), new Point(cx + o, cy - o + arm) });
+            // Bottom-left bracket
+            g.DrawLines(p, new Point[] { new Point(cx - o, cy + o - arm), new Point(cx - o, cy + o), new Point(cx - o + arm, cy + o) });
+            // Bottom-right bracket
+            g.DrawLines(p, new Point[] { new Point(cx + o - arm, cy + o), new Point(cx + o, cy + o), new Point(cx + o, cy + o - arm) });
+        }
+        g.SmoothingMode = SmoothingMode.None;
+        using (Brush b = new SolidBrush(pal.Blue))
+        {
+            // Top-left finder square
+            g.FillRectangle(b, cx - 5, cy - 5, 4, 4);
+            // Top-right finder square
+            g.FillRectangle(b, cx + 1, cy - 5, 4, 4);
+            // Bottom-left finder square
+            g.FillRectangle(b, cx - 5, cy + 1, 4, 4);
+            // Bottom-right data modules
+            g.FillRectangle(b, cx + 1, cy + 1, 2, 2);
+            g.FillRectangle(b, cx + 3, cy + 3, 2, 2);
         }
     }
 
@@ -2935,25 +2988,30 @@ class PopupForm : Form
     {
         bool hasAccounts = accounts.Count > 0;
         int totalW = CodeList.RowW;
-        int headerOff = hasUpdate ? (HeaderH + 1) : 0;
+        int headerOff = HeaderH + 1;
         int topOff = hasAccounts ? 30 : 0;
         int footerH = FooterH + topOff;
         int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
         int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - headerOff - 24);
         int listH = Math.Min(rawH, maxH);
-        if (hasUpdate)
-        {
-            updateHeader.SetBounds(1, 1, totalW, HeaderH);
-            lblUpdate.SetBounds(10, 0, totalW - 84, HeaderH);
-            btnUpdate.SetBounds(totalW - 68, (HeaderH - 24) / 2, 58, 24);
-        }
-        updateHeader.Visible = hasUpdate;
+
+        header.SetBounds(1, 1, totalW, HeaderH);
+        int exportW = 74;
+        int importW = 74;
+        int updateW = 68;
+        int exportX = totalW - 8 - exportW;
+        int importX = exportX - 6 - importW;
+        int updateX = importX - 6 - updateW;
+        btnExport.SetBounds(exportX, (HeaderH - 26) / 2, exportW, 26);
+        btnImport.SetBounds(importX, (HeaderH - 26) / 2, importW, 26);
+        btnUpdate.SetBounds(updateX, (HeaderH - 24) / 2, updateW, 24);
+        btnUpdate.Visible = hasUpdate;
+
         list.SetBounds(1, 1 + headerOff, totalW, listH);
         footer.ShowCountdown = hasAccounts;
         footer.SetBounds(1, 1 + headerOff + listH, totalW, footerH);
-        status.SetBounds(10, 10 + topOff, totalW - 74, 20);
-        btnImport.SetBounds(totalW - 60, 8 + topOff, 24, 22);
-        btnExport.SetBounds(totalW - 34, 8 + topOff, 24, 22);
+        status.SetBounds(10, 10 + topOff, totalW - 48, 20);
+        btnQrScan.SetBounds(totalW - 36, 6 + topOff, 26, 26);
         tbName.SetBounds(10, 40 + topOff, 88, 24);
         tbKey.SetBounds(104, 40 + topOff, totalW - 168, 24);
         btnAdd.SetBounds(totalW - 58, 39 + topOff, 48, tbName.Height + 2);
@@ -3023,7 +3081,6 @@ class PopupForm : Form
         {
             string ver = Updater.FormatVersion(version);
             hasUpdate = true;
-            lblUpdate.Text = "Update " + ver + " available";
             tip.SetToolTip(btnUpdate, "Install update " + ver + "...");
         }
         else
@@ -3115,6 +3172,23 @@ class PopupForm : Form
         if (added > 0 && accounts.Count >= added)
             list.SelectRow(accounts.Count - added);
         SetStatus("Imported " + added + " account(s)", false, true);
+    }
+
+    public void RefreshAfterQuickScan(int added, string singleName)
+    {
+        ShowPopup();
+        if (added > 0 && accounts.Count >= added)
+            list.SelectRow(accounts.Count - added);
+        string msg = (added == 1 && !string.IsNullOrEmpty(singleName))
+            ? ("Added " + singleName)
+            : ("Imported " + added + " account(s)");
+        SetStatus(msg, false, true);
+    }
+
+    public void ShowStatusMessage(string msg, bool isError)
+    {
+        ShowPopup();
+        SetStatus(msg, isError, !isError);
     }
 
     public void HidePopup()
@@ -5502,6 +5576,7 @@ class TrayApp : ApplicationContext
     ToolStripMenuItem shortcutMenuItem;
     ToolStripMenuItem updateMenuItem;
     ImportForm activeImport;
+    CameraQrForm activeCamera;
     ExportForm activeExport;
     ShortcutForm activeShortcut;
     UpdateForm activeUpdate;
@@ -5532,6 +5607,7 @@ class TrayApp : ApplicationContext
         popup = new PopupForm(accounts);
         popup.ImportRequested += OpenImportDialog;
         popup.ExportRequested += OpenExportDialog;
+        popup.CameraScanRequested += OpenQuickCameraScan;
         popup.UpdateRequested += delegate { if (availableUpdate != null) OpenUpdateDialog(availableUpdate); };
         IntPtr warm = popup.Handle;             // create the window now so the first click/hotkey is instant
         GC.KeepAlive(warm);
@@ -5725,6 +5801,55 @@ class TrayApp : ApplicationContext
             activeImport = null;
             if (res == DialogResult.OK && dlg.AddedCount > 0)
                 popup.RefreshAfterImport(dlg.AddedCount);
+        }
+    }
+
+    void OpenQuickCameraScan()
+    {
+        if (activeCamera != null && !activeCamera.IsDisposed)
+        {
+            activeCamera.Activate();
+            return;
+        }
+        string scanned = null;
+        DialogResult res;
+        using (CameraQrForm cam = new CameraQrForm())
+        {
+            activeCamera = cam;
+            res = cam.ShowDialog();
+            scanned = cam.ScannedText;
+            activeCamera = null;
+        }
+        if (res != DialogResult.OK || string.IsNullOrEmpty(scanned))
+        {
+            popup.ShowPopup();
+            return;
+        }
+        ImportBatch batch = OtpImport.ParseText(scanned, accounts);
+        if (batch.Ready.Count > 0)
+        {
+            int added = batch.Ready.Count;
+            accounts.AddRange(batch.Ready);
+            try { Store.Save(accounts); }
+            catch (IOException)
+            {
+                accounts.RemoveRange(accounts.Count - added, added);
+                popup.ShowStatusMessage("Could not save account", true);
+                return;
+            }
+            popup.RefreshAfterQuickScan(added, added == 1 ? batch.Ready[0].Name : null);
+        }
+        else if (batch.UrlsFound == 0)
+        {
+            popup.ShowStatusMessage("QR is not an otpauth link", true);
+        }
+        else if (batch.Duplicates > 0)
+        {
+            popup.ShowStatusMessage("Account already exists", true);
+        }
+        else
+        {
+            popup.ShowStatusMessage("Invalid or unsupported QR code", true);
         }
     }
 
