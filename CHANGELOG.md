@@ -9,6 +9,11 @@ platform-specific entries are prefixed with **Windows** or **Linux**.
 
 ## [Unreleased]
 
+## [1.0.15] - 2026-12-21
+
+### Changed
+- Move available update button to blue top header bar
+
 ## [1.0.14] - 2026-12-20
 
 ### Added

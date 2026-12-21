@@ -1,3 +1,9 @@
+totp-codes-tray (1.0.15-1~noble1) noble; urgency=medium
+
+  * Move available update button to blue top header bar
+
+ -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 08:51:08 +0000
+
 totp-codes-tray (1.0.14-1~noble1) noble; urgency=medium
 
   * All: Unified single-source-of-truth versioning (VERSION, CHANGELOG.md, scripts/version.py) and cross-platform CI release workflow (.github/workflows/release.yml) that verifies version parity and publishes Windows and Linux artifacts together with SHA256SUMS.txt.
@@ -5,11 +11,13 @@ totp-codes-tray (1.0.14-1~noble1) noble; urgency=medium
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 21:39:52 +0000
 
+
 totp-codes-tray (1.0.13-1~noble1) noble; urgency=medium
 
   * Auto-restart running user tray instances during package upgrade (postinst).
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 17:55:00 +0200
+
 
 
 totp-codes-tray (1.0.12-1~noble1) noble; urgency=medium
@@ -19,6 +27,7 @@ totp-codes-tray (1.0.12-1~noble1) noble; urgency=medium
   * Open popup on cold start when invoked with --show or --toggle.
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 17:06:00 +0200
+
 
 
 totp-codes-tray (1.0.11-1~noble1) noble; urgency=medium
