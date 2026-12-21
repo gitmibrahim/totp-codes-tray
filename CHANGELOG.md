@@ -9,6 +9,14 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-21
+
+### Fixed
+- close popup and restore focus on Escape from any control
+
+### Changed
+- use macos-15, parallel universal Swift builds, module cache, and ULFO DMG
+
 ## [1.3.0] - 2026-12-21
 
 ### Added
