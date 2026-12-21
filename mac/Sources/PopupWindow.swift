@@ -235,7 +235,7 @@ final class CodeListView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let t = tracking { removeTrackingArea(t) }
-        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseExited, .activeAlways], owner: self, userInfo: nil)
+        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
         addTrackingArea(t)
         tracking = t
     }
@@ -543,7 +543,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     let panel: TotpPanel
     private let rootView = FlippedView()
     private let headerView = FlippedView()
+    private let headerDivider = FlippedView()
     private let footerView = FlippedView()
+    private let footerDivider = FlippedView()
     private let listView: CodeListView
     private let countdownView = CountdownStripView()
     private let btnImport: HeaderActionButton
@@ -635,10 +637,12 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         rootView.addSubview(listView)
         rootView.addSubview(footerView)
 
+        headerView.addSubview(headerDivider)
         headerView.addSubview(btnUpdate)
         headerView.addSubview(btnImport)
         headerView.addSubview(btnExport)
 
+        footerView.addSubview(footerDivider)
         footerView.addSubview(countdownView)
         footerView.addSubview(lblStatus)
         footerView.addSubview(btnQrScan)
@@ -663,7 +667,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         panel.appearance = NSAppearance(named: Settings.dark ? .darkAqua : .aqua)
         rootView.bgColor = pal.border
         headerView.bgColor = pal.rowAlt
+        headerDivider.bgColor = pal.border
         footerView.bgColor = pal.rowAlt
+        footerDivider.bgColor = pal.border
         btnUpdate.fillColor = pal.blue
         btnAdd.fillColor = pal.blue
         lblStatus.textColor = pal.muted
@@ -709,12 +715,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         rootView.frame = NSRect(x: 0, y: 0, width: totalW, height: totalH)
 
         headerView.frame = NSRect(x: 1, y: 1, width: w, height: Self.headerH)
-        let headerDividerTag = 999
-        headerView.viewWithTag(headerDividerTag)?.removeFromSuperview()
-        let hDiv = FlippedView(frame: NSRect(x: 0, y: Self.headerH - 1, width: w, height: 1))
-        hDiv.tag = headerDividerTag
-        hDiv.bgColor = Palette.current.border
-        headerView.addSubview(hDiv)
+        headerDivider.frame = NSRect(x: 0, y: Self.headerH - 1, width: w, height: 1)
 
         btnExport.frame = NSRect(x: w - 8 - 74, y: 5, width: 74, height: 26)
         btnImport.frame = NSRect(x: w - 8 - 74 - 6 - 74, y: 5, width: 74, height: 26)
@@ -728,18 +729,12 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
         var y: CGFloat = 0
         if hasAcc {
+            footerDivider.isHidden = true
             countdownView.frame = NSRect(x: 0, y: 0, width: w, height: CountdownStripView.stripH)
             y = CountdownStripView.stripH
         } else {
-            let fDivTag = 998
-            footerView.viewWithTag(fDivTag)?.removeFromSuperview()
-            let fDiv = FlippedView(frame: NSRect(x: 0, y: 0, width: w, height: 1))
-            fDiv.tag = fDivTag
-            fDiv.bgColor = Palette.current.border
-            footerView.addSubview(fDiv)
-        }
-        if hasAcc {
-            footerView.viewWithTag(998)?.removeFromSuperview()
+            footerDivider.isHidden = false
+            footerDivider.frame = NSRect(x: 0, y: 0, width: w, height: 1)
         }
 
         lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 50, height: 18)
