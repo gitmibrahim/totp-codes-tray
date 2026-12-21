@@ -24,6 +24,12 @@ A lightweight system tray app for 2FA (TOTP) codes on **Windows** and **Linux**:
 | :---: | :---: |
 | ![Shortcut dialog](docs/screenshots/dialog-shortcut.png) | ![Update dialog](docs/screenshots/dialog-update.png) |
 
+### System tray icon (adaptive dark / light)
+
+| Windows taskbar | Linux top bar / panel |
+| :---: | :---: |
+| ![Windows system tray icon](docs/screenshots/tray-icon-windows.png) | ![Linux panel tray icon](docs/screenshots/tray-icon-linux.png) |
+
 <sub>Screenshots use synthetic RFC 6238 demo accounts — no real secrets.</sub>
 
 ## Features
