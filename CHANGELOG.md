@@ -9,6 +9,9 @@ platform-specific entries are prefixed with **Windows** or **Linux**.
 
 ## [Unreleased]
 
+### Fixed
+- **Windows**: Use logical `Cursor.Position` instead of raw `WH_MOUSE_LL` physical coordinates in the outside-click mouse hook so clicks on popup buttons (including quick QR scan) aren't dismissed early on DPI-scaled displays (e.g. 125%/150%).
+
 ## [1.1.0] - 2026-12-21
 
 ### Added
