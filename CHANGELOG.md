@@ -9,6 +9,11 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-22
+
+### Fixed
+- harden security, prevent data loss, and enable full Tab navigation
+
 ## [1.3.1] - 2026-12-21
 
 ### Fixed
