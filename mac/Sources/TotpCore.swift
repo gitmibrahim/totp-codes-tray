@@ -10,6 +10,7 @@
 // - GitHub Releases auto-updater (.dmg / .zip download, install, and relaunch)
 
 import CommonCrypto
+import Darwin
 import Foundation
 import Security
 
@@ -75,6 +76,49 @@ enum AppPaths {
         )
     }
 
+    static func writePrivateFile(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to create secure temp file"])
+        }
+        var writeFailed = false
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let n = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if n <= 0 {
+                    writeFailed = true
+                    break
+                }
+                offset += n
+                remaining -= n
+            }
+        }
+        if !writeFailed {
+            _ = Darwin.fsync(fd)
+        }
+        Darwin.close(fd)
+        if writeFailed {
+            Darwin.unlink(tmp.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to write secure file"])
+        }
+        if Darwin.rename(tmp.path, url.path) != 0 {
+            let err = Int(errno)
+            Darwin.unlink(tmp.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err, userInfo: [NSLocalizedDescriptionKey: "Failed to replace file"])
+        }
+    }
+
     static func appBundleURL() -> URL? {
         let url = Bundle.main.bundleURL
         if url.pathExtension.lowercased() == "app" {
@@ -124,8 +168,7 @@ final class Settings {
         let url = AppPaths.settingsFile()
         let data = "theme=\(dark ? "dark" : "light")\nshortcut=\(shortcut)\n"
         do {
-            try data.write(to: url, atomically: true, encoding: .utf8)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try AppPaths.writePrivateFile(Data(data.utf8), to: url)
             exists = true
         } catch {
             // ignore write error
@@ -471,8 +514,7 @@ enum KeychainProvider {
         AppPaths.ensureAppSupportDir()
         let url = AppPaths.keyFile()
         let b64 = Data(key.base64EncodedString().utf8)
-        try? b64.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try? AppPaths.writePrivateFile(b64, to: url)
         backendName = "keyfile"
     }
 
@@ -489,6 +531,10 @@ enum KeychainProvider {
             return fileKey
         }
         guard create else { return nil }
+        // Refuse to generate a brand-new key if an encrypted store already exists.
+        if FileManager.default.fileExists(atPath: AppPaths.storeFile().path) {
+            return nil
+        }
 
         let newKey = StoreCrypto.randomBytes(count: 32)
         if !keychainSet(newKey) {
@@ -500,6 +546,18 @@ enum KeychainProvider {
 }
 
 enum Store {
+    static var unreadableLines: [String] = []
+    static var locked: Bool = false
+    static var loadError: String?
+
+    static func sanitizeName(_ s: String?) -> String {
+        guard let s = s else { return "" }
+        return s.replacingOccurrences(of: "\t", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
     static func make(name: String, key: String) -> Account {
         let norm = Totp.normalize(key)
         return Account(name: name, key: norm, secret: Totp.decode(norm))
@@ -507,39 +565,79 @@ enum Store {
 
     static func load() -> [Account] {
         let url = AppPaths.storeFile()
-        guard FileManager.default.fileExists(atPath: url.path),
-              let master = KeychainProvider.getOrCreateKey(create: false),
-              let content = try? String(contentsOf: url, encoding: .utf8) else {
+        unreadableLines = []
+        locked = false
+        loadError = nil
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return []
+        }
+        guard let master = KeychainProvider.getOrCreateKey(create: false) else {
+            locked = true
+            loadError = "Encryption key unavailable (Keychain may be locked)."
+            return []
+        }
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
+            loadError = "Could not read accounts.dat."
             return []
         }
         var items: [Account] = []
         for rawLine in content.components(separatedBy: .newlines) {
-            guard let tab = rawLine.firstIndex(of: "\t"), tab > rawLine.startIndex else { continue }
-            let name = String(rawLine[..<tab])
+            if rawLine.isEmpty { continue }
+            guard let tab = rawLine.firstIndex(of: "\t"), tab > rawLine.startIndex else {
+                unreadableLines.append(rawLine)
+                continue
+            }
+            let prefix = String(rawLine[..<tab])
             let token = String(rawLine[rawLine.index(after: tab)...])
             if let clearData = StoreCrypto.decrypt(master: master, token: token),
                let clear = String(data: clearData, encoding: .utf8) {
-                items.append(make(name: name, key: clear))
+                if prefix == "#v2" {
+                    guard let sep = clear.firstIndex(of: "\t"), sep > clear.startIndex else {
+                        unreadableLines.append(rawLine)
+                        continue
+                    }
+                    let accName = sanitizeName(String(clear[..<sep]))
+                    let accKey = String(clear[clear.index(after: sep)...])
+                    items.append(make(name: accName, key: accKey))
+                } else {
+                    items.append(make(name: sanitizeName(prefix), key: clear))
+                }
+            } else {
+                unreadableLines.append(rawLine)
             }
         }
         return items
     }
 
     static func save(_ accounts: [Account]) throws {
+        if locked || loadError != nil {
+            throw NSError(
+                domain: "TotpStore",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: loadError ?? "Refusing to overwrite accounts while store is locked."]
+            )
+        }
         AppPaths.ensureAppSupportDir()
         guard let master = KeychainProvider.getOrCreateKey(create: true) else {
             throw NSError(domain: "TotpStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not obtain encryption key"])
         }
         var lines: [String] = []
-        lines.reserveCapacity(accounts.count)
+        lines.reserveCapacity(accounts.count + unreadableLines.count)
         for a in accounts {
-            let token = StoreCrypto.encrypt(master: master, plaintext: Data(a.key.utf8))
-            lines.append("\(a.name)\t\(token)\n")
+            let plain = "\(sanitizeName(a.name))\t\(a.key)"
+            let token = StoreCrypto.encrypt(master: master, plaintext: Data(plain.utf8))
+            lines.append("#v2\t\(token)\n")
+        }
+        for bad in unreadableLines {
+            lines.append("\(bad)\n")
         }
         let target = AppPaths.storeFile()
+        if FileManager.default.fileExists(atPath: target.path),
+           let existing = try? Data(contentsOf: target) {
+            try? AppPaths.writePrivateFile(existing, to: target.appendingPathExtension("bak"))
+        }
         let content = lines.joined()
-        try content.write(to: target, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        try AppPaths.writePrivateFile(Data(content.utf8), to: target)
     }
 
     static func has(_ accounts: [Account], name: String) -> Bool {
@@ -561,8 +659,10 @@ enum Store {
         for fname in names.sorted() {
             let fpath = directory.appendingPathComponent(fname)
             var subDir: ObjCBool = false
-            guard fm.fileExists(atPath: fpath.path, isDirectory: &subDir), !subDir.boolValue,
-                  !has(accounts, name: fname),
+            let cleanName = sanitizeName(fname)
+            guard !cleanName.isEmpty,
+                  fm.fileExists(atPath: fpath.path, isDirectory: &subDir), !subDir.boolValue,
+                  !has(accounts, name: cleanName),
                   let text = try? String(contentsOf: fpath, encoding: .utf8) else {
                 continue
             }
@@ -570,7 +670,7 @@ enum Store {
             if let m = rx.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
                m.numberOfRanges >= 2 {
                 let key = ns.substring(with: m.range(at: 1))
-                accounts.append(make(name: fname, key: key))
+                accounts.append(make(name: cleanName, key: key))
                 added += 1
             }
         }
@@ -606,7 +706,10 @@ enum OtpImport {
 
         var seen = existing
         for m in matches {
-            let url = ns.substring(with: m.range).trimmingCharacters(in: .whitespacesAndNewlines)
+            var url = ns.substring(with: m.range).trimmingCharacters(in: .whitespacesAndNewlines)
+            while let last = url.last, ",;)]".contains(last) {
+                url.removeLast()
+            }
             let low = url.lowercased()
             if low.hasPrefix("otpauth-migration://") {
                 if !parseMigrationUrl(url, seen: &seen, batch: batch) {
@@ -622,11 +725,7 @@ enum OtpImport {
     }
 
     private static func sanitizeName(_ s: String?) -> String {
-        guard let s = s else { return "" }
-        return s.replacingOccurrences(of: "\t", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespaces)
+        Store.sanitizeName(s)
     }
 
     private static func formatName(rawName: String, issuer: String) -> String {
@@ -851,7 +950,7 @@ enum OtpImport {
             }
         }
 
-        if otpType == 1 || (algorithm != 0 && algorithm != 1) || (digits != 0 && digits != 1) {
+        if (otpType != 0 && otpType != 2) || (algorithm != 0 && algorithm != 1) || (digits != 0 && digits != 1) {
             batch.unsupported += 1
             return true
         }
@@ -1061,6 +1160,7 @@ struct UpdateInfo {
     let remoteVersion: [Int]
     let tag: String
     let downloadURL: URL
+    let checksumsURL: URL?
     let fileName: String
     let sizeBytes: Int64
     let releaseNotes: String
@@ -1068,10 +1168,68 @@ struct UpdateInfo {
     let isDmg: Bool
 }
 
+private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let url = request.url, Updater.isAllowedURL(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 enum Updater {
     static let latestReleaseAPI = "https://api.github.com/repos/\(AppConfig.repoOwner)/\(AppConfig.repoName)/releases/latest"
     static let recentReleasesAPI = "https://api.github.com/repos/\(AppConfig.repoOwner)/\(AppConfig.repoName)/releases?per_page=10"
     private static let userAgent = "TOTP-Codes-Tray-macOS-Updater"
+    private static let allowedHosts: Set<String> = [
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]
+
+    static func isAllowedURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return allowedHosts.contains(host)
+    }
+
+    static func sha256Hex(of fileURL: URL) throws -> String {
+        let data = try Data(contentsOf: fileURL)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { buf in
+            _ = CC_SHA256(buf.baseAddress, CC_LONG(buf.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func findExpectedSHA256(in sumsText: String, fileName: String) -> String? {
+        let target = (fileName as NSString).lastPathComponent.lowercased()
+        for raw in sumsText.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2 else { continue }
+            let hash = String(parts[0]).lowercased()
+            guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { continue }
+            var listed = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            if listed.hasPrefix("*") { listed.removeFirst() }
+            if (listed as NSString).lastPathComponent.lowercased() == target {
+                return hash
+            }
+        }
+        return nil
+    }
 
     static func parseVersion(_ text: String?) -> [Int]? {
         guard var s = text?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
@@ -1130,31 +1288,46 @@ enum Updater {
         let notes = ((dict["body"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard let assets = dict["assets"] as? [[String: Any]] else { return nil }
 
-        // Prefer .dmg asset, fallback to macOS .zip asset
+        // Prefer .dmg asset, fallback to macOS .zip asset; also locate SHA256SUMS.txt
+        var checksumsURL: URL?
+        var dmgInfo: UpdateInfo?
         var fallbackZip: UpdateInfo?
         for asset in assets {
-            let name = (asset["name"] as? String) ?? ""
+            let rawName = (asset["name"] as? String) ?? ""
+            let name = (rawName as NSString).lastPathComponent
             let urlStr = (asset["browser_download_url"] as? String) ?? ""
             let size = (asset["size"] as? NSNumber)?.int64Value ?? 0
-            guard urlStr.hasPrefix("https://"), let url = URL(string: urlStr) else { continue }
+            guard let url = URL(string: urlStr), isAllowedURL(url) else { continue }
             let low = name.lowercased()
-            if low.hasSuffix(".dmg") {
-                return UpdateInfo(
+            if low == "sha256sums.txt" {
+                checksumsURL = url
+            }
+        }
+        for asset in assets {
+            let rawName = (asset["name"] as? String) ?? ""
+            let name = (rawName as NSString).lastPathComponent
+            let urlStr = (asset["browser_download_url"] as? String) ?? ""
+            let size = (asset["size"] as? NSNumber)?.int64Value ?? 0
+            guard let url = URL(string: urlStr), isAllowedURL(url) else { continue }
+            let low = name.lowercased()
+            if dmgInfo == nil && low.hasSuffix(".dmg") {
+                dmgInfo = UpdateInfo(
                     remoteVersion: ver,
                     tag: tag.isEmpty ? formatVersion(ver) : tag,
                     downloadURL: url,
+                    checksumsURL: checksumsURL,
                     fileName: name,
                     sizeBytes: size,
                     releaseNotes: notes,
                     sourceLabel: "GitHub Releases",
                     isDmg: true
                 )
-            }
-            if fallbackZip == nil && low.hasSuffix(".zip") && (low.contains("mac") || low.contains("darwin") || low.contains("osx")) {
+            } else if fallbackZip == nil && low.hasSuffix(".zip") && (low.contains("mac") || low.contains("darwin") || low.contains("osx")) {
                 fallbackZip = UpdateInfo(
                     remoteVersion: ver,
                     tag: tag.isEmpty ? formatVersion(ver) : tag,
                     downloadURL: url,
+                    checksumsURL: checksumsURL,
                     fileName: name,
                     sizeBytes: size,
                     releaseNotes: notes,
@@ -1163,7 +1336,7 @@ enum Updater {
                 )
             }
         }
-        return fallbackZip
+        return dmgInfo ?? fallbackZip
     }
 
     private static func fetchJSON(urlString: String, timeout: TimeInterval = 12) throws -> (status: Int, data: Data) {
@@ -1179,13 +1352,15 @@ enum Updater {
         var outStatus = 0
         var outError: Error?
 
-        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+        let session = URLSession(configuration: .ephemeral, delegate: SafeRedirectDelegate(), delegateQueue: nil)
+        let task = session.dataTask(with: req) { data, resp, err in
             outError = err
             if let http = resp as? HTTPURLResponse {
                 outStatus = http.statusCode
             }
             if let data = data { outData = data }
             sem.signal()
+            session.finishTasksAndInvalidate()
         }
         task.resume()
         _ = sem.wait(timeout: .now() + timeout + 2)
@@ -1233,14 +1408,35 @@ enum Updater {
         isCancelled: @escaping () -> Bool,
         completion: @escaping (Result<URL, Error>) -> Void
     ) {
-        guard info.downloadURL.scheme?.lowercased() == "https" else {
-            completion(.failure(NSError(domain: "TotpUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "Refusing non-HTTPS update URL."])))
+        guard isAllowedURL(info.downloadURL) else {
+            completion(.failure(NSError(domain: "TotpUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "Refusing untrusted update URL."])))
+            return
+        }
+        guard let sumsURL = info.checksumsURL, isAllowedURL(sumsURL) else {
+            completion(.failure(NSError(domain: "TotpUpdater", code: 10, userInfo: [NSLocalizedDescriptionKey: "Release is missing SHA256SUMS.txt; refusing unverified update."])))
+            return
+        }
+
+        // Fetch SHA256SUMS.txt first so we can verify integrity before mounting or replacing the app.
+        let expectedSHA: String
+        do {
+            let sumsResp = try fetchJSON(urlString: sumsURL.absoluteString, timeout: 12)
+            guard sumsResp.status == 200,
+                  let sumsText = String(data: sumsResp.data, encoding: .utf8),
+                  let found = findExpectedSHA256(in: sumsText, fileName: info.fileName) else {
+                completion(.failure(NSError(domain: "TotpUpdater", code: 11, userInfo: [NSLocalizedDescriptionKey: "SHA256SUMS.txt does not contain a checksum for \(info.fileName)."])))
+                return
+            }
+            expectedSHA = found
+        } catch {
+            completion(.failure(error))
             return
         }
 
         final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
             let destURL: URL
             let expectedSize: Int64
+            let expectedSHA: String
             let onProgress: (Int64, Int64) -> Void
             let isCancelled: () -> Bool
             let completion: (Result<URL, Error>) -> Void
@@ -1249,15 +1445,31 @@ enum Updater {
             init(
                 destURL: URL,
                 expectedSize: Int64,
+                expectedSHA: String,
                 onProgress: @escaping (Int64, Int64) -> Void,
                 isCancelled: @escaping () -> Bool,
                 completion: @escaping (Result<URL, Error>) -> Void
             ) {
                 self.destURL = destURL
                 self.expectedSize = expectedSize
+                self.expectedSHA = expectedSHA
                 self.onProgress = onProgress
                 self.isCancelled = isCancelled
                 self.completion = completion
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                task: URLSessionTask,
+                willPerformHTTPRedirection response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping (URLRequest?) -> Void
+            ) {
+                if let url = request.url, Updater.isAllowedURL(url) {
+                    completionHandler(request)
+                } else {
+                    completionHandler(nil)
+                }
             }
 
             func urlSession(
@@ -1280,10 +1492,15 @@ enum Updater {
                 finished = true
                 do {
                     let fm = FileManager.default
+                    let actual = try Updater.sha256Hex(of: location)
+                    guard StoreCrypto.constantTimeEqual(Data(actual.utf8), Data(expectedSHA.utf8)) else {
+                        throw NSError(domain: "TotpUpdater", code: 12, userInfo: [NSLocalizedDescriptionKey: "SHA-256 checksum verification failed for downloaded update."])
+                    }
                     if fm.fileExists(atPath: destURL.path) {
                         try fm.removeItem(at: destURL)
                     }
                     try fm.moveItem(at: location, to: destURL)
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
                     completion(.success(destURL))
                 } catch {
                     completion(.failure(error))
@@ -1302,6 +1519,7 @@ enum Updater {
         let delegate = DownloadDelegate(
             destURL: destURL,
             expectedSize: info.sizeBytes,
+            expectedSHA: expectedSHA,
             onProgress: onProgress,
             isCancelled: isCancelled,
             completion: completion
@@ -1380,7 +1598,7 @@ enum Updater {
         let targetPath = targetBundle.path.replacingOccurrences(of: "'", with: "'\\''")
         let stagedPath = stagedApp.path.replacingOccurrences(of: "'", with: "'\\''")
         let workPath = workDir.path.replacingOccurrences(of: "'", with: "'\\''")
-        let archivePath = archiveURL.path.replacingOccurrences(of: "'", with: "'\\''")
+        let archivePath = archiveURL.deletingLastPathComponent().path.replacingOccurrences(of: "'", with: "'\\''")
 
         let script = """
         #!/bin/sh

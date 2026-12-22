@@ -22,6 +22,7 @@ APP_NAME="TOTP Codes Tray"
 APP_BUNDLE="${APP_NAME}.app"
 BUNDLE_ID="com.gitmibrahim.totp-codes-tray"
 DMG_URL="https://github.com/gitmibrahim/totp-codes-tray/releases/latest/download/TOTPCodesTray.dmg"
+SUMS_URL="https://github.com/gitmibrahim/totp-codes-tray/releases/latest/download/SHA256SUMS.txt"
 
 DEST_DIR="/Applications"
 FROM_SOURCE=0
@@ -99,8 +100,21 @@ if [[ "$FROM_SOURCE" -eq 1 ]]; then
   fi
 else
   DMG_FILE="$WORK/TOTPCodesTray.dmg"
+  SUMS_FILE="$WORK/SHA256SUMS.txt"
   echo "Downloading latest TOTP Codes Tray for macOS..."
   curl -fsSL "$DMG_URL" -o "$DMG_FILE"
+  echo "Verifying SHA-256 checksum..."
+  curl -fsSL "$SUMS_URL" -o "$SUMS_FILE"
+  EXPECTED_SHA="$(awk '$2 == "TOTPCodesTray.dmg" || $2 == "*TOTPCodesTray.dmg" { print tolower($1); exit }' "$SUMS_FILE")"
+  if [[ -z "$EXPECTED_SHA" ]]; then
+    echo "Error: SHA256SUMS.txt did not contain an entry for TOTPCodesTray.dmg." >&2
+    exit 1
+  fi
+  ACTUAL_SHA="$(shasum -a 256 "$DMG_FILE" | awk '{ print tolower($1) }')"
+  if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+    echo "Error: Checksum mismatch for TOTPCodesTray.dmg (expected $EXPECTED_SHA, got $ACTUAL_SHA)." >&2
+    exit 1
+  fi
 
   MOUNT_DIR="$WORK/mnt"
   mkdir -p "$MOUNT_DIR"

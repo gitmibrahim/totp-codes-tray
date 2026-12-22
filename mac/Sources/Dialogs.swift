@@ -77,6 +77,7 @@ final class SolidButton: NSButton {
     private var tracking: NSTrackingArea?
 
     override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHidden }
 
     convenience init(title: String, target: AnyObject?, action: Selector?) {
         self.init(frame: .zero)
@@ -86,6 +87,17 @@ final class SolidButton: NSButton {
         self.isBordered = false
         self.setButtonType(.momentaryChange)
         self.wantsLayer = true
+    }
+
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
+
+    override func keyDown(with event: NSEvent) {
+        if isEnabled && (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
+            sendAction(action, to: target)
+            return
+        }
+        super.keyDown(with: event)
     }
 
     override func updateTrackingAreas() {
@@ -114,6 +126,15 @@ final class SolidButton: NSButton {
         let sz = s.size(withAttributes: attrs)
         let pt = NSPoint(x: (bounds.width - sz.width) / 2.0, y: (bounds.height - sz.height) / 2.0)
         s.draw(at: pt, withAttributes: attrs)
+
+        if window?.firstResponder === self && isEnabled {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: max(1, cornerRadius - 1), yRadius: max(1, cornerRadius - 1))
+            ring.lineWidth = 1.5
+            let pattern: [CGFloat] = [2, 2]
+            ring.setLineDash(pattern, count: 2, phase: 0)
+            labelColor.setStroke()
+            ring.stroke()
+        }
     }
 }
 
@@ -128,6 +149,7 @@ final class OutlineButton: NSButton {
     private var tracking: NSTrackingArea?
 
     override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHidden }
 
     convenience init(title: String, target: AnyObject?, action: Selector?) {
         self.init(frame: .zero)
@@ -136,6 +158,17 @@ final class OutlineButton: NSButton {
         self.action = action
         self.isBordered = false
         self.setButtonType(.momentaryChange)
+    }
+
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
+
+    override func keyDown(with event: NSEvent) {
+        if isEnabled && (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
+            sendAction(action, to: target)
+            return
+        }
+        super.keyDown(with: event)
     }
 
     override func updateTrackingAreas() {
@@ -165,6 +198,15 @@ final class OutlineButton: NSButton {
         let s = title as NSString
         let sz = s.size(withAttributes: attrs)
         s.draw(at: NSPoint(x: (bounds.width - sz.width) / 2.0, y: (bounds.height - sz.height) / 2.0), withAttributes: attrs)
+
+        if window?.firstResponder === self && isEnabled {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: max(1, cornerRadius - 1), yRadius: max(1, cornerRadius - 1))
+            ring.lineWidth = 1.5
+            let pattern: [CGFloat] = [2, 2]
+            ring.setLineDash(pattern, count: 2, phase: 0)
+            Palette.current.blue.setStroke()
+            ring.stroke()
+        }
     }
 }
 
@@ -569,13 +611,6 @@ final class ImportWindowController: NSObject, NSWindowDelegate, NSTextViewDelega
         cancelBtn.frame = NSRect(x: w - 96, y: 262, width: 80, height: 30)
         root.addSubview(cancelBtn)
 
-        // Prefill from clipboard if it contains an otpauth link
-        if let clip = Clipboard.readText()?.trimmingCharacters(in: .whitespacesAndNewlines) {
-            let low = clip.lowercased()
-            if low.contains("otpauth-migration://") || low.contains("otpauth://") {
-                textView.string = clip
-            }
-        }
         updatePreview()
         window.center()
     }
@@ -626,9 +661,10 @@ final class ImportWindowController: NSObject, NSWindowDelegate, NSTextViewDelega
     private func appendScanned(_ payload: String) {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let existing = Set(textView.string.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
         if textView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             textView.string = trimmed
-        } else {
+        } else if !existing.contains(trimmed) {
             textView.string += "\n" + trimmed
         }
         updatePreview()
@@ -845,9 +881,9 @@ final class ExportWindowController: NSObject, NSWindowDelegate {
     @objc private func copyClicked() {
         let txt = textView.string
         guard !txt.isEmpty else { return }
-        Clipboard.copyText(txt)
+        Clipboard.copyText(txt, clearAfterSeconds: 60)
         statusLabel.textColor = Palette.current.green
-        statusLabel.stringValue = "Copied to clipboard."
+        statusLabel.stringValue = "Copied to clipboard (auto-clears in 60s)."
     }
 
     @objc private func saveClicked() {
@@ -860,8 +896,7 @@ final class ExportWindowController: NSObject, NSWindowDelegate {
         panel.level = .floating
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try txt.write(to: url, atomically: true, encoding: .utf8)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                try AppPaths.writePrivateFile(Data(txt.utf8), to: url)
                 statusLabel.textColor = Palette.current.green
                 statusLabel.stringValue = "Saved to \(url.lastPathComponent)."
             } catch {
@@ -1168,7 +1203,14 @@ final class UpdateWindowController: NSObject, NSWindowDelegate {
         statusLabel.textColor = Palette.current.blue
         statusLabel.stringValue = "Downloading \(info.fileName)..."
 
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent(info.fileName)
+        let dlDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("totp-dl-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dlDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let dest = dlDir.appendingPathComponent(info.isDmg ? "update.dmg" : "update.zip")
         Updater.download(
             info,
             to: dest,
@@ -1209,16 +1251,19 @@ final class UpdateWindowController: NSObject, NSWindowDelegate {
                                     NSApp.terminate(nil)
                                 }
                             } catch {
+                                try? FileManager.default.removeItem(at: dlDir)
                                 DispatchQueue.main.async {
                                     self.downloading = false
                                     self.installBtn.isEnabled = true
                                     self.laterBtn.title = "Close"
+                                    self.progressBar.isHidden = true
                                     self.statusLabel.textColor = Palette.current.red
                                     self.statusLabel.stringValue = error.localizedDescription
                                 }
                             }
                         }
                     case .failure(let err):
+                        try? FileManager.default.removeItem(at: dlDir)
                         self.downloading = false
                         self.installBtn.isEnabled = true
                         self.laterBtn.title = "Close"

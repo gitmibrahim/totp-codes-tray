@@ -437,7 +437,7 @@ class KeyringProvider:
     @classmethod
     def _try_secret_tool_store(cls, key: bytes) -> bool:
         if not shutil.which("secret-tool"):
-            return None
+            return False
         try:
             b64 = base64.b64encode(key).decode("ascii")
             proc = subprocess.run(
@@ -529,6 +529,16 @@ class KeyringProvider:
 
 
 class Store:
+    unreadable_lines: List[str] = []
+    locked: bool = False
+    load_error: Optional[str] = None
+
+    @staticmethod
+    def sanitize_name(s: Optional[str]) -> str:
+        if not s:
+            return ""
+        return s.replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
     @staticmethod
     def make(name: str, key: str) -> Account:
         norm = Totp.normalize(key)
@@ -539,35 +549,60 @@ class Store:
             secret = None
         return Account(name=name, key=norm, secret=secret)
 
-    @staticmethod
-    def load() -> List[Account]:
+    @classmethod
+    def load(cls) -> List[Account]:
         path = Paths.store_file()
         items: List[Account] = []
+        cls.unreadable_lines = []
+        cls.locked = False
+        cls.load_error = None
         if not os.path.isfile(path):
             return items
         master = KeyringProvider.get_or_create_key(create=False)
         if master is None:
+            cls.locked = True
+            cls.load_error = "Encryption key unavailable (keyring may be locked)."
             return items
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for raw_line in f:
                     line = raw_line.rstrip("\r\n")
+                    if not line:
+                        continue
                     tab = line.find("\t")
                     if tab <= 0:
+                        cls.unreadable_lines.append(line)
                         continue
-                    name = line[:tab]
+                    prefix = line[:tab]
                     token = line[tab + 1 :]
                     try:
                         clear = _decrypt_secret(master, token).decode("utf-8")
-                        items.append(Store.make(name, clear))
+                        if prefix == "#v2":
+                            sep = clear.find("\t")
+                            if sep <= 0:
+                                cls.unreadable_lines.append(line)
+                                continue
+                            items.append(
+                                cls.make(
+                                    cls.sanitize_name(clear[:sep]), clear[sep + 1 :]
+                                )
+                            )
+                        else:
+                            items.append(cls.make(cls.sanitize_name(prefix), clear))
                     except Exception:
+                        cls.unreadable_lines.append(line)
                         continue
-        except OSError:
-            pass
+        except OSError as exc:
+            cls.load_error = str(exc)
         return items
 
-    @staticmethod
-    def save(accounts: List[Account]) -> None:
+    @classmethod
+    def save(cls, accounts: List[Account]) -> None:
+        if cls.locked or cls.load_error:
+            raise OSError(
+                cls.load_error or "Refusing to overwrite accounts while store is locked."
+            )
+        target = Paths.store_file()
         cfg_dir = Paths.config_dir()
         os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
         master = KeyringProvider.get_or_create_key(create=True)
@@ -576,14 +611,24 @@ class Store:
 
         lines = []
         for a in accounts:
-            token = _encrypt_secret(master, a.key.encode("utf-8"))
-            lines.append(f"{a.name}\t{token}\n")
+            plain = f"{cls.sanitize_name(a.name)}\t{a.key}"
+            token = _encrypt_secret(master, plain.encode("utf-8"))
+            lines.append(f"#v2\t{token}\n")
+        for bad in cls.unreadable_lines:
+            lines.append(f"{bad}\n")
 
-        target = Paths.store_file()
         tmp_path = target + ".tmp"
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.writelines(lines)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.isfile(target):
+            try:
+                shutil.copy2(target, target + ".bak")
+                os.chmod(target + ".bak", 0o600)
+            except OSError:
+                pass
         os.replace(tmp_path, target)
         try:
             os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
@@ -605,13 +650,16 @@ class Store:
             fpath = os.path.join(directory, fname)
             if not os.path.isfile(fpath):
                 continue
+            clean_name = Store.sanitize_name(fname)
+            if not clean_name:
+                continue
             try:
                 with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                     text = f.read()
                 m = rx.search(text)
-                if not m or Store.has(accounts, fname):
+                if not m or Store.has(accounts, clean_name):
                     continue
-                accounts.append(Store.make(fname, m.group(1)))
+                accounts.append(Store.make(clean_name, m.group(1)))
                 added += 1
             except OSError:
                 continue
@@ -646,7 +694,7 @@ class OtpImport:
 
         seen = list(existing)
         for raw_url in matches:
-            url = raw_url.strip()
+            url = raw_url.strip().rstrip(",;)]")
             low = url.lower()
             if low.startswith("otpauth-migration://"):
                 try:
@@ -662,9 +710,7 @@ class OtpImport:
 
     @staticmethod
     def _sanitize_name(s: Optional[str]) -> str:
-        if not s:
-            return ""
-        return s.replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+        return Store.sanitize_name(s)
 
     @classmethod
     def _format_name(cls, raw_name: str, issuer: str) -> str:
@@ -875,7 +921,7 @@ class OtpImport:
                 pos = cls._skip_field(buf, pos, wire, end)
 
         if (
-            otp_type == 1
+            otp_type not in (0, 2)
             or algorithm not in (0, 1)
             or digits not in (0, 1)
         ):
@@ -1190,6 +1236,14 @@ class UpdateInfo:
     release_notes: str = ""
     source_label: str = "GitHub"
     is_tarball: bool = False
+    checksums_url: str = ""
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not Updater.is_allowed_url(newurl):
+            raise urllib.error.URLError("Refusing redirect to untrusted URL.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class Updater:
@@ -1203,6 +1257,36 @@ class Updater:
         f"https://codeload.github.com/{REPO_OWNER}/{REPO_NAME}/tar.gz/refs/heads/master"
     )
     USER_AGENT = "TOTP-Codes-Tray-Linux-Updater"
+    ALLOWED_HOSTS = frozenset(
+        {
+            "github.com",
+            "api.github.com",
+            "raw.githubusercontent.com",
+            "codeload.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        }
+    )
+    _MAX_FILE_BYTES = 5 * 1024 * 1024
+    _MAX_TOTAL_BYTES = 20 * 1024 * 1024
+
+    @classmethod
+    def is_allowed_url(cls, url: str) -> bool:
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError:
+            return False
+        if parsed.scheme.lower() != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+        return host in cls.ALLOWED_HOSTS
+
+    @classmethod
+    def _urlopen(cls, req: urllib.request.Request, timeout: float):
+        if not cls.is_allowed_url(req.full_url):
+            raise ValueError("Refusing untrusted update URL.")
+        opener = urllib.request.build_opener(_SafeRedirectHandler)
+        return opener.open(req, timeout=timeout)
 
     @staticmethod
     def parse_version(text: Optional[str]) -> Optional[Tuple[int, ...]]:
@@ -1234,10 +1318,23 @@ class Updater:
     def _fetch_text(cls, url: str, timeout: float = 12.0) -> Tuple[int, str]:
         req = urllib.request.Request(url, headers={"User-Agent": cls.USER_AGENT})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with cls._urlopen(req, timeout=timeout) as resp:
                 return resp.status, resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             return e.code, ""
+
+    @staticmethod
+    def _find_expected_sha256(sums_text: str, file_name: str) -> Optional[str]:
+        target = os.path.basename(file_name).lower()
+        for raw in sums_text.splitlines():
+            line = raw.strip()
+            m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+            if not m:
+                continue
+            listed = os.path.basename(m.group(2).strip()).lower()
+            if listed == target:
+                return m.group(1).lower()
+        return None
 
     @classmethod
     def parse_release_json(cls, raw_json: str) -> Optional[UpdateInfo]:
@@ -1247,34 +1344,47 @@ class Updater:
             data = json.loads(raw_json)
         except json.JSONDecodeError:
             return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("draft") or data.get("prerelease"):
+            return None
         tag = str(data.get("tag_name") or "")
         ver = cls.parse_version(tag)
         if not ver:
             return None
         notes = str(data.get("body") or "").strip()
 
-        # Prefer a Linux tarball asset if published, otherwise use GitHub's source tarball
+        checksums_url = ""
+        linux_asset = None
         for asset in data.get("assets") or []:
             name = str(asset.get("name") or "")
             url = str(asset.get("browser_download_url") or "")
             size = int(asset.get("size") or 0)
-            if not url.startswith("https://"):
+            if not cls.is_allowed_url(url):
                 continue
             low = name.lower()
-            if "linux" in low and (low.endswith(".tar.gz") or low.endswith(".tgz")):
-                return UpdateInfo(
-                    remote_version=ver,
-                    tag=tag or cls.format_version(ver),
-                    download_url=url,
-                    file_name=name,
-                    size_bytes=size,
-                    release_notes=notes,
-                    source_label="GitHub Release",
-                    is_tarball=True,
-                )
+            if low == "sha256sums.txt":
+                checksums_url = url
+                continue
+            if linux_asset is None and "linux" in low and (low.endswith(".tar.gz") or low.endswith(".tgz")):
+                linux_asset = (os.path.basename(name), url, size)
+
+        if linux_asset is not None:
+            name, url, size = linux_asset
+            return UpdateInfo(
+                remote_version=ver,
+                tag=tag or cls.format_version(ver),
+                download_url=url,
+                file_name=name,
+                size_bytes=size,
+                release_notes=notes,
+                source_label="GitHub Release",
+                is_tarball=True,
+                checksums_url=checksums_url,
+            )
 
         tar_url = str(data.get("tarball_url") or "")
-        if tar_url.startswith("https://"):
+        if cls.is_allowed_url(tar_url):
             return UpdateInfo(
                 remote_version=ver,
                 tag=tag or cls.format_version(ver),
@@ -1284,6 +1394,7 @@ class Updater:
                 release_notes=notes,
                 source_label="GitHub Release",
                 is_tarball=True,
+                checksums_url=checksums_url,
             )
         return None
 
@@ -1332,17 +1443,29 @@ class Updater:
         on_progress: Optional[Callable[[int, int], None]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> str:
-        if not info.download_url.startswith("https://"):
-            raise ValueError("Refusing non-HTTPS update URL.")
+        if not cls.is_allowed_url(info.download_url):
+            raise ValueError("Refusing untrusted update URL.")
+
+        expected_sha: Optional[str] = None
+        if info.checksums_url and cls.is_allowed_url(info.checksums_url):
+            s_code, s_text = cls._fetch_text(info.checksums_url)
+            if s_code == 200 and s_text:
+                expected_sha = cls._find_expected_sha256(s_text, info.file_name)
+        # If downloading a release asset (not GitHub's dynamic source tarball), require a checksum.
+        is_dynamic_source = "/tarball/" in info.download_url or "codeload.github.com" in info.download_url
+        if not is_dynamic_source and not expected_sha:
+            raise ValueError(f"Release is missing SHA-256 checksum for {info.file_name}.")
 
         req = urllib.request.Request(
             info.download_url, headers={"User-Agent": cls.USER_AGENT}
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        hasher = hashlib.sha256()
+        with cls._urlopen(req, timeout=30) as resp:
             total_hdr = resp.headers.get("Content-Length")
             total = int(total_hdr) if total_hdr and total_hdr.isdigit() else info.size_bytes
             got = 0
-            with open(dest_path, "wb") as out:
+            fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as out:
                 while True:
                     if is_cancelled and is_cancelled():
                         raise InterruptedError("Download cancelled.")
@@ -1350,9 +1473,19 @@ class Updater:
                     if not chunk:
                         break
                     out.write(chunk)
+                    hasher.update(chunk)
                     got += len(chunk)
+                    if got > cls._MAX_TOTAL_BYTES:
+                        raise ValueError("Update archive exceeds maximum allowed size.")
                     if on_progress:
                         on_progress(got, total)
+
+        if expected_sha and not hmac.compare_digest(hasher.hexdigest().lower(), expected_sha):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+            raise ValueError("SHA-256 checksum verification failed for downloaded update.")
         return dest_path
 
     @staticmethod
@@ -1362,12 +1495,13 @@ class Updater:
 
     @staticmethod
     def apply_tarball_update(tar_path: str, install_dir: str) -> None:
-        """Safely extracts linux/*.py files from a release tarball into install_dir."""
+        """Safely extracts linux/*.py files from a release tarball into install_dir with rollback."""
         if Updater.is_system_install(install_dir):
             raise PermissionError(
                 "Installed system-wide (apt/dpkg). Run: sudo apt update && sudo apt upgrade totp-codes-tray"
             )
         with tempfile.TemporaryDirectory(prefix="totp-update-") as tmp:
+            total_extracted = 0
             with tarfile.open(tar_path, "r:gz") as tf:
                 members = tf.getmembers()
                 extracted: Dict[str, str] = {}
@@ -1382,27 +1516,52 @@ class Updater:
                     fname = parts[-1]
                     if not (fname.endswith(".py") or fname == "install.sh"):
                         continue
+                    if m.size < 0 or m.size > Updater._MAX_FILE_BYTES:
+                        raise ValueError(f"Unexpected file size in update archive: {fname}")
                     # Match either <root>/linux/<file> or direct <file>
                     if (len(parts) >= 2 and parts[-2] == "linux") or len(parts) == 1:
                         src = tf.extractfile(m)
                         if src is None:
                             continue
+                        data = src.read(Updater._MAX_FILE_BYTES + 1)
+                        if len(data) > Updater._MAX_FILE_BYTES:
+                            raise ValueError(f"Decompressed file too large: {fname}")
+                        total_extracted += len(data)
+                        if total_extracted > Updater._MAX_TOTAL_BYTES:
+                            raise ValueError("Extracted update exceeds maximum allowed size.")
                         dst = os.path.join(tmp, fname)
                         with open(dst, "wb") as out:
-                            out.write(src.read())
+                            out.write(data)
                         extracted[fname] = dst
 
             if "totp_tray.py" not in extracted or "totp_core.py" not in extracted:
                 raise ValueError("Update archive does not contain Linux app files.")
 
             os.makedirs(install_dir, exist_ok=True)
-            for fname, src_path in extracted.items():
-                target = os.path.join(install_dir, fname)
-                stage = target + ".new"
-                shutil.copy2(src_path, stage)
-                if fname in ("totp_tray.py", "install.sh"):
-                    os.chmod(stage, 0o755)
-                os.replace(stage, target)
+            backups: Dict[str, str] = {}
+            replaced: List[str] = []
+            try:
+                for fname, src_path in extracted.items():
+                    target = os.path.join(install_dir, fname)
+                    if os.path.isfile(target):
+                        bak = os.path.join(tmp, fname + ".bak")
+                        shutil.copy2(target, bak)
+                        backups[target] = bak
+                    stage = target + ".new"
+                    shutil.copy2(src_path, stage)
+                    if fname in ("totp_tray.py", "install.sh"):
+                        os.chmod(stage, 0o755)
+                    os.replace(stage, target)
+                    replaced.append(target)
+            except Exception:
+                for target in reversed(replaced):
+                    bak = backups.get(target)
+                    if bak and os.path.isfile(bak):
+                        try:
+                            shutil.copy2(bak, target)
+                        except OSError:
+                            pass
+                raise
 
     @staticmethod
     def restart_app(exit_cb: Optional[Callable[[], None]] = None) -> None:

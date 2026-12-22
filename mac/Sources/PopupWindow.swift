@@ -24,6 +24,7 @@ final class HeaderActionButton: NSButton {
     private var tracking: NSTrackingArea?
 
     override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHidden }
 
     init(kind: Kind, title: String, tooltip: String, target: AnyObject?, action: Selector?) {
         self.kind = kind
@@ -34,6 +35,17 @@ final class HeaderActionButton: NSButton {
         self.action = action
         self.isBordered = false
         self.setButtonType(.momentaryChange)
+    }
+
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
+
+    override func keyDown(with event: NSEvent) {
+        if isEnabled && (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
+            sendAction(action, to: target)
+            return
+        }
+        super.keyDown(with: event)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
@@ -100,6 +112,15 @@ final class HeaderActionButton: NSButton {
         p.stroke()
 
         s.draw(at: NSPoint(x: x0 + glyphW + gap, y: (bounds.height - sz.height) / 2.0), withAttributes: attrs)
+
+        if window?.firstResponder === self {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 3, yRadius: 3)
+            ring.lineWidth = 1.5
+            let pattern: [CGFloat] = [2, 2]
+            ring.setLineDash(pattern, count: 2, phase: 0)
+            pal.blue.setStroke()
+            ring.stroke()
+        }
     }
 }
 
@@ -108,6 +129,7 @@ final class QrScanIconButton: NSButton {
     private var tracking: NSTrackingArea?
 
     override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHidden }
 
     init(tooltip: String, target: AnyObject?, action: Selector?) {
         super.init(frame: .zero)
@@ -116,6 +138,17 @@ final class QrScanIconButton: NSButton {
         self.action = action
         self.isBordered = false
         self.setButtonType(.momentaryChange)
+    }
+
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
+
+    override func keyDown(with event: NSEvent) {
+        if isEnabled && (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
+            sendAction(action, to: target)
+            return
+        }
+        super.keyDown(with: event)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
@@ -160,6 +193,15 @@ final class QrScanIconButton: NSButton {
         NSRect(x: cx - 5, y: cy + 1, width: 4, height: 4).fill()
         NSRect(x: cx + 1, y: cy + 1, width: 2, height: 2).fill()
         NSRect(x: cx + 3, y: cy + 3, width: 2, height: 2).fill()
+
+        if window?.firstResponder === self {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 3, yRadius: 3)
+            ring.lineWidth = 1.5
+            let pattern: [CGFloat] = [2, 2]
+            ring.setLineDash(pattern, count: 2, phase: 0)
+            pal.blue.setStroke()
+            ring.stroke()
+        }
     }
 }
 
@@ -178,6 +220,9 @@ final class CodeListView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
 
     init(accountsProvider: @escaping () -> [Account], onActivate: @escaping (Account) -> Void) {
         self.accountsProvider = accountsProvider
@@ -363,6 +408,13 @@ final class CodeListView: NSView {
             let thumbY = maxOff > 0 ? scrollOffset * (bounds.height - thumbH) / maxOff : 0
             pal.border.setFill()
             NSRect(x: bounds.width - 3, y: thumbY, width: 3, height: thumbH).fill()
+        }
+
+        if window?.firstResponder === self {
+            pal.blue.setStroke()
+            let border = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
+            border.lineWidth = 2
+            border.stroke()
         }
     }
 }
@@ -1045,8 +1097,68 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         return true
     }
 
+    private func collectFocusableViews(in container: NSView) -> [NSView] {
+        var result: [NSView] = []
+        let children = container.subviews.sorted { a, b in
+            if abs(a.frame.minY - b.frame.minY) > 6 {
+                return a.frame.minY < b.frame.minY
+            }
+            return a.frame.minX < b.frame.minX
+        }
+        for v in children {
+            if v.isHidden || v.alphaValue <= 0.01 { continue }
+            if let tf = v as? NSTextField {
+                if tf.isEditable && tf.isEnabled {
+                    result.append(tf)
+                }
+                continue
+            }
+            if let ctrl = v as? NSControl {
+                if ctrl.isEnabled && ctrl.acceptsFirstResponder {
+                    result.append(ctrl)
+                }
+                continue
+            }
+            if v.acceptsFirstResponder {
+                result.append(v)
+            } else if !v.subviews.isEmpty {
+                result.append(contentsOf: collectFocusableViews(in: v))
+            }
+        }
+        return result
+    }
+
+    private func advanceFocus(backward: Bool) -> Bool {
+        let items = collectFocusableViews(in: rootView)
+        guard !items.isEmpty else { return false }
+        let fr = panel.firstResponder
+        var currentIdx: Int?
+        for (i, v) in items.enumerated() {
+            if fr === v {
+                currentIdx = i
+                break
+            }
+            if let tf = v as? NSTextField, fr === tf.currentEditor() {
+                currentIdx = i
+                break
+            }
+        }
+        let nextIdx: Int
+        if let idx = currentIdx {
+            nextIdx = backward
+                ? (idx == 0 ? items.count - 1 : idx - 1)
+                : (idx + 1) % items.count
+        } else {
+            nextIdx = backward ? items.count - 1 : 0
+        }
+        resetTypeAhead()
+        panel.makeFirstResponder(items[nextIdx])
+        return true
+    }
+
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
         let fr = panel.firstResponder
+        let inList = (fr === listView)
         let inName = (fr === tbName || fr === tbName.currentEditor())
         let inKey = (fr === tbKey || fr === tbKey.currentEditor())
         let inInput = inName || inKey
@@ -1071,14 +1183,15 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             resetTypeAhead()
             hide(restoreFocus: true)
             return true
-        case 48: // Tab
-            if !inInput { resetTypeAhead() }
+        case 48: // Tab / Shift+Tab across all visible focusable views (including future controls)
+            let backward = event.modifierFlags.contains(.shift)
+            return advanceFocus(backward: backward)
         case 51: // Delete / Backspace
-            if !inInput && handleTypeAheadBackspace(accs: accs) {
+            if inList && handleTypeAheadBackspace(accs: accs) {
                 return true
             }
         case 125: // Down
-            if !inInput && n > 0 {
+            if inList && n > 0 {
                 resetTypeAhead()
                 listView.selectRow((listView.selected + 1) % n)
                 return true
@@ -1088,19 +1201,19 @@ final class PopupController: NSObject, NSTextFieldDelegate {
                 resetTypeAhead()
                 panel.makeFirstResponder(listView)
                 return true
-            } else if n > 0 {
+            } else if inList && n > 0 {
                 resetTypeAhead()
                 listView.selectRow(listView.selected <= 0 ? n - 1 : listView.selected - 1)
                 return true
             }
         case 115: // Home
-            if !inInput && n > 0 {
+            if inList && n > 0 {
                 resetTypeAhead()
                 listView.selectRow(0)
                 return true
             }
         case 119: // End
-            if !inInput && n > 0 {
+            if inList && n > 0 {
                 resetTypeAhead()
                 listView.selectRow(n - 1)
                 return true
@@ -1114,14 +1227,16 @@ final class PopupController: NSObject, NSTextFieldDelegate {
                 addAccount()
                 return true
             }
-            resetTypeAhead()
-            if listView.selected >= 0 && listView.selected < n {
-                _ = copyAccount(accs[listView.selected])
-                hide(restoreFocus: true)
-                return true
+            if inList {
+                resetTypeAhead()
+                if listView.selected >= 0 && listView.selected < n {
+                    _ = copyAccount(accs[listView.selected])
+                    hide(restoreFocus: true)
+                    return true
+                }
             }
         default:
-            if !inInput && n > 0 {
+            if inList && n > 0 {
                 let disallowed: NSEvent.ModifierFlags = [.control, .option, .command]
                 if event.modifierFlags.intersection(disallowed).isEmpty,
                    let chars = event.characters, chars.count == 1,

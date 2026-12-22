@@ -124,7 +124,10 @@ class SingleInstanceServer:
             except OSError:
                 return False
 
-        os.makedirs(os.path.dirname(self._path), exist_ok=True)
+        sock_dir = os.path.dirname(self._path)
+        os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+        # Ensure fallback /tmp socket is created with 0600 permissions atomically (no bind/chmod race).
+        old_umask = os.umask(0o077)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.bind(self._path)
@@ -134,6 +137,8 @@ class SingleInstanceServer:
         except OSError:
             sock.close()
             return False
+        finally:
+            os.umask(old_umask)
 
         self._sock = sock
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -367,7 +372,7 @@ class GnomeShortcutHelper:
     def _format_list(items: List[str]) -> str:
         if not items:
             return "[]"
-        return "[" + ", ".join("'" + s.replace("'", "\\'") + "'" for s in items) + "]"
+        return "[" + ", ".join("'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'" for s in items) + "]"
 
     @classmethod
     def is_available(cls) -> bool:
@@ -666,6 +671,7 @@ class HotKeyManager:
         self._paused = False
         self._current = ShortcutSpec()
         self._pending_spec: Optional[ShortcutSpec] = None
+        self._apply_done = threading.Event()
         self._wake_r, self._wake_w = os.pipe()
         self._thread: Optional[threading.Thread] = None
         self._portal = PortalGlobalShortcuts(on_hotkey)
@@ -728,13 +734,13 @@ class HotKeyManager:
 
         with self._lock:
             self._pending_spec = self._current
+        self._apply_done.clear()
         if self._thread is None or not self._thread.is_alive():
             self._stop.clear()
             self._thread = threading.Thread(target=self._run_x11, daemon=True)
             self._thread.start()
         self._wake()
-        # Brief wait to let the grab report status
-        time.sleep(0.05)
+        self._apply_done.wait(timeout=0.5)
         return self.mode
 
     def _run_x11(self) -> None:
@@ -812,6 +818,7 @@ class HotKeyManager:
                         self._pending_spec = None
                 if pending is not None:
                     grab_spec(pending)
+                    self._apply_done.set()
 
                 try:
                     rlist, _, _ = select.select([xfd, self._wake_r], [], [], 0.25)
@@ -1388,8 +1395,8 @@ def capture_screen_to_pixbuf():
     """
     from gi.repository import Gdk, GdkPixbuf
 
-    tmp_fd, tmp_path = tempfile.mkstemp(prefix="totp-snip-", suffix=".png")
-    os.close(tmp_fd)
+    tmp_dir = tempfile.mkdtemp(prefix="totp-snip-")
+    tmp_path = os.path.join(tmp_dir, "screen.png")
     try:
         commands: List[List[str]] = []
         if is_wayland():
@@ -1443,11 +1450,7 @@ def capture_screen_to_pixbuf():
             "Install 'scrot', 'maim', or 'gnome-screenshot', or use 'Image file...'."
         )
     finally:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- V4L2 camera capture
@@ -1540,13 +1543,29 @@ class CameraCapture:
             from gi.repository import Gst
 
             Gst.init(None)
-            desc = (
-                f"v4l2src device={device.path} ! videoconvert ! "
-                f"videoscale ! video/x-raw,format=RGB,width={self.width},height={self.height} ! "
-                "appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
+            pipe = Gst.Pipeline.new("totp-cam")
+            src = Gst.ElementFactory.make("v4l2src", "src")
+            conv = Gst.ElementFactory.make("videoconvert", "conv")
+            scale = Gst.ElementFactory.make("videoscale", "scale")
+            caps_filter = Gst.ElementFactory.make("capsfilter", "caps")
+            sink = Gst.ElementFactory.make("appsink", "sink")
+            if not all((pipe, src, conv, scale, caps_filter, sink)):
+                return False
+            src.set_property("device", device.path)
+            caps_filter.set_property(
+                "caps",
+                Gst.Caps.from_string(
+                    f"video/x-raw,format=RGB,width={self.width},height={self.height}"
+                ),
             )
-            pipe = Gst.parse_launch(desc)
-            sink = pipe.get_by_name("sink")
+            sink.set_property("emit-signals", True)
+            sink.set_property("max-buffers", 1)
+            sink.set_property("drop", True)
+            sink.set_property("sync", False)
+            for elem in (src, conv, scale, caps_filter, sink):
+                pipe.add(elem)
+            if not (src.link(conv) and conv.link(scale) and scale.link(caps_filter) and caps_filter.link(sink)):
+                return False
 
             def on_new_sample(appsink):
                 sample = appsink.emit("pull-sample")

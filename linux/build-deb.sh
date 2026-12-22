@@ -22,7 +22,7 @@ fi
 if [ -f "$REPO_ROOT/VERSION" ]; then
   VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
 else
-  VERSION="$(python3 -c "import re; s=open('$SCRIPT_DIR/totp_core.py').read(); print(re.search(r'APP_VERSION\s*=\s*\"([\d.]+)\"', s).group(1))")"
+  VERSION="$(python3 -c 'import re, sys; s = open(sys.argv[1], encoding="utf-8").read(); print(re.search(r"APP_VERSION\s*=\s*\"([\d.]+)\"", s).group(1))' "$SCRIPT_DIR/totp_core.py")"
 fi
 PKG_NAME="${APP_ID}_${VERSION}_all"
 STAGE="$(mktemp -d)"

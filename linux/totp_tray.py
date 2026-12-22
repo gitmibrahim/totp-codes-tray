@@ -19,6 +19,7 @@ import math
 import os
 import random
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -40,6 +41,7 @@ from totp_core import (
     DEFAULT_SHORTCUT,
     Account,
     ImportBatch,
+    KeyringProvider,
     OtpExport,
     OtpImport,
     Paths,
@@ -219,6 +221,17 @@ def _build_css(pal: Palette) -> bytes:
     button.totp-header-btn:hover {{
         background-color: {_hex(pal.sel)};
     }}
+    button.totp-header-btn:focus,
+    button.totp-icon-btn:focus,
+    button.totp-secondary:focus {{
+        outline: 1.5px dotted {_hex(pal.blue)};
+        outline-offset: -2px;
+    }}
+    button.totp-primary:focus,
+    button.totp-update:focus {{
+        outline: 1.5px dotted #ffffff;
+        outline-offset: -2px;
+    }}
     label.totp-header-btn-lbl {{
         color: {_hex(pal.blue)};
         font-weight: 600;
@@ -348,10 +361,62 @@ def make_tray_pixbuf(light_panel: bool, size: int = 24) -> GdkPixbuf.Pixbuf:
     )
 
 
-def copy_text_to_clipboard(text: str) -> None:
+_clip_clear_timer_id = 0
+_clip_last_secret: Optional[str] = None
+
+
+def _clear_clipboard_if_matching() -> bool:
+    global _clip_clear_timer_id, _clip_last_secret
+    _clip_clear_timer_id = 0
+    expected = _clip_last_secret
+    _clip_last_secret = None
+    if not expected:
+        return False
     cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-    cb.set_text(text, -1)
-    cb.store()
+    if cb.wait_for_text() == expected:
+        cb.clear()
+        cb.store()
+    return False
+
+
+def copy_text_to_clipboard(text: str, clear_after_seconds: int = 30) -> None:
+    """Copy sensitive text with password-manager exclusion hint and auto-clear timer."""
+    global _clip_clear_timer_id, _clip_last_secret
+    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    try:
+        targets = [
+            Gtk.TargetEntry.new("UTF8_STRING", 0, 0),
+            Gtk.TargetEntry.new("TEXT", 0, 0),
+            Gtk.TargetEntry.new("STRING", 0, 0),
+            Gtk.TargetEntry.new("x-kde-passwordManagerHint", 0, 1),
+        ]
+
+        def get_cb(_clipboard, sel_data, info, _user_data):
+            if info == 1:
+                sel_data.set(Gdk.Atom.intern("x-kde-passwordManagerHint", False), 8, b"secret")
+            else:
+                sel_data.set_text(text, -1)
+
+        def clear_cb(_clipboard, _user_data):
+            pass
+
+        if cb.set_with_data(targets, get_cb, clear_cb, None):
+            cb.store()
+        else:
+            cb.set_text(text, -1)
+            cb.store()
+    except Exception:
+        cb.set_text(text, -1)
+        cb.store()
+
+    _clip_last_secret = text
+    if _clip_clear_timer_id != 0:
+        GLib.source_remove(_clip_clear_timer_id)
+        _clip_clear_timer_id = 0
+    if clear_after_seconds > 0:
+        _clip_clear_timer_id = GLib.timeout_add_seconds(
+            clear_after_seconds, _clear_clipboard_if_matching
+        )
 
 
 def set_status_class(label: Gtk.Label, kind: str) -> None:
@@ -553,6 +618,12 @@ class CodeListArea(Gtk.DrawingArea):
             cr.set_source_rgb(*pal.border)
             cr.rectangle(w - 3, thumb_y, 3, thumb_h)
             cr.fill()
+
+        if self.has_focus():
+            cr.set_source_rgb(*pal.blue)
+            cr.set_line_width(2.0)
+            cr.rectangle(1.0, 1.0, max(0.0, w - 2.0), max(0.0, h - 2.0))
+            cr.stroke()
         return True
 
 
@@ -744,7 +815,7 @@ def _make_header_action_button(
     btn = Gtk.Button()
     btn.get_style_context().add_class("totp-header-btn")
     btn.set_tooltip_text(tooltip)
-    btn.set_can_focus(False)
+    btn.set_can_focus(True)
     btn.set_valign(Gtk.Align.CENTER)
     btn.set_size_request(74, 26)
 
@@ -777,7 +848,7 @@ def _make_qr_scan_icon_button(pal_getter: Callable[[], Palette], tooltip: str, o
     btn = Gtk.Button()
     btn.get_style_context().add_class("totp-icon-btn")
     btn.set_tooltip_text(tooltip)
-    btn.set_can_focus(False)
+    btn.set_can_focus(True)
     btn.set_size_request(26, 26)
     da = Gtk.DrawingArea()
     da.set_size_request(26, 26)
@@ -846,6 +917,7 @@ class PopupWindow(Gtk.Window):
         self.last_hide_time = 0.0
         self._prev_x11_window = 0
         self._timer_id = 0
+        self._focus_out_timer_id = 0
         self._has_update = False
         self._type_ahead = ""
         self._type_ahead_time = 0.0
@@ -897,7 +969,7 @@ class PopupWindow(Gtk.Window):
 
         self.btn_update = Gtk.Button(label="Update")
         self.btn_update.get_style_context().add_class("totp-update")
-        self.btn_update.set_can_focus(False)
+        self.btn_update.set_can_focus(True)
         self.btn_update.set_valign(Gtk.Align.CENTER)
         self.btn_update.set_size_request(68, 24)
         self.btn_update.set_margin_top(6)
@@ -1041,7 +1113,7 @@ class PopupWindow(Gtk.Window):
     def _copy_account(self, acc: Account) -> bool:
         if not acc or not acc.code:
             return False
-        copy_text_to_clipboard(acc.code)
+        copy_text_to_clipboard(acc.code, clear_after_seconds=30)
         acc.copied_until = time.time() + 1.3
         self.code_list.queue_draw()
         return True
@@ -1160,12 +1232,17 @@ class PopupWindow(Gtk.Window):
 
     def _on_focus_out(self, _widget, _event) -> bool:
         # Defer slightly so focus moving between child widgets doesn't hide the popup
+        if self._focus_out_timer_id != 0:
+            GLib.source_remove(self._focus_out_timer_id)
+            self._focus_out_timer_id = 0
+
         def check() -> bool:
+            self._focus_out_timer_id = 0
             if self.get_visible() and not self.is_active():
                 self.hide_popup(False)
             return False
 
-        GLib.timeout_add(80, check)
+        self._focus_out_timer_id = GLib.timeout_add(80, check)
         return False
 
     TYPE_AHEAD_TIMEOUT = 1.0
@@ -1236,7 +1313,7 @@ class PopupWindow(Gtk.Window):
 
         if in_list:
             n = len(self.accounts)
-            if key == Gdk.KEY_Tab:
+            if key in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
                 self._reset_type_ahead()
                 return False
             if key == Gdk.KEY_BackSpace:
@@ -1818,12 +1895,6 @@ class ImportDialog(Gtk.Dialog):
         btn_cancel.connect("clicked", lambda _b: self.response(Gtk.ResponseType.CANCEL))
         actions.pack_start(btn_cancel, False, False, 0)
 
-        # Prefill from clipboard if it contains an otpauth URL
-        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clip = cb.wait_for_text()
-        if clip and ("otpauth-migration://" in clip.lower() or "otpauth://" in clip.lower()):
-            self.buf.set_text(clip.strip())
-
         self._update_preview()
         self.show_all()
 
@@ -1847,9 +1918,10 @@ class ImportDialog(Gtk.Dialog):
     def _insert_decoded(self, decoded: str) -> None:
         clean = decoded.strip()
         cur = self._get_text()
+        existing_lines = {line.strip() for line in cur.splitlines() if line.strip()}
         if not cur.strip():
             self.buf.set_text(clean)
-        elif clean not in cur:
+        elif clean not in existing_lines:
             self.buf.set_text(cur.rstrip() + "\n" + clean)
         self._update_preview()
         if self._batch.urls_found == 0:
@@ -1857,22 +1929,24 @@ class ImportDialog(Gtk.Dialog):
 
     def _scan_screen(self) -> None:
         self.hide()
-        while Gtk.events_pending():
-            Gtk.main_iteration()
-        time.sleep(0.18)
-        pb, err = run_screen_snip_modal()
-        self.show_all()
-        self.present()
-        if err:
-            self._set_error(err.replace("\n", " "))
-            return
-        if pb is None:
-            return
-        decoded = decode_pixbuf(pb)
-        if not decoded:
-            self._set_error("No QR code found in screen region. Try a tighter crop.")
-            return
-        self._insert_decoded(decoded)
+
+        def do_capture() -> bool:
+            pb, err = run_screen_snip_modal()
+            self.show_all()
+            self.present()
+            if err:
+                self._set_error(err.replace("\n", " "))
+                return False
+            if pb is None:
+                return False
+            decoded = decode_pixbuf(pb)
+            if not decoded:
+                self._set_error("No QR code found in screen region. Try a tighter crop.")
+                return False
+            self._insert_decoded(decoded)
+            return False
+
+        GLib.timeout_add(180, do_capture)
 
     def _scan_camera(self) -> None:
         dlg = CameraQrDialog(self)
@@ -2085,8 +2159,8 @@ class ExportDialog(Gtk.Dialog):
         txt = self._get_output()
         if not txt:
             return
-        copy_text_to_clipboard(txt)
-        self.lbl_status.set_text("Copied export link(s) to clipboard.")
+        copy_text_to_clipboard(txt, clear_after_seconds=60)
+        self.lbl_status.set_text("Copied export link(s) to clipboard (auto-clears in 60s).")
         set_status_class(self.lbl_status, "totp-ok")
 
     def _save(self) -> None:
@@ -2111,12 +2185,9 @@ class ExportDialog(Gtk.Dialog):
         if res != Gtk.ResponseType.OK or not path:
             return
         try:
-            with open(path, "w", encoding="utf-8") as f:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(txt)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
             self.lbl_status.set_text(f"Saved to {os.path.basename(path)}")
             set_status_class(self.lbl_status, "totp-ok")
         except OSError:
@@ -2401,10 +2472,8 @@ class UpdateDialog(Gtk.Dialog):
         self.lbl_status.set_text(f"Downloading {self.info.file_name}...")
         set_status_class(self.lbl_status, "totp-muted")
 
-        tmp_path = os.path.join(
-            tempfile.gettempdir(),
-            f"totp-codes-tray-update-{Updater.format_version(self.info.remote_version)}.tar.gz",
-        )
+        tmp_dir = tempfile.mkdtemp(prefix="totp-update-")
+        tmp_path = os.path.join(tmp_dir, "update.tar.gz")
 
         def on_prog(got: int, total: int) -> None:
             def ui() -> bool:
@@ -2433,11 +2502,7 @@ class UpdateDialog(Gtk.Dialog):
             def finish() -> bool:
                 self._downloading = False
                 if self._cancel or isinstance(err, InterruptedError):
-                    try:
-                        if os.path.exists(tmp_path):
-                            os.remove(tmp_path)
-                    except OSError:
-                        pass
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
                     self.progress.hide()
                     self.btn_install.set_sensitive(True)
                     self.btn_close.set_label("Later")
@@ -2445,6 +2510,7 @@ class UpdateDialog(Gtk.Dialog):
                     set_status_class(self.lbl_status, "totp-muted")
                     return False
                 if err is not None:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
                     self.progress.hide()
                     self.btn_install.set_sensitive(True)
                     self.btn_close.set_label("Later")
@@ -2456,13 +2522,12 @@ class UpdateDialog(Gtk.Dialog):
                 set_status_class(self.lbl_status, "totp-ok")
                 try:
                     Updater.apply_tarball_update(tmp_path, _HERE)
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
                     self.response(Gtk.ResponseType.OK)
                     Updater.restart_app(self.on_before_restart)
                 except Exception as exc:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    self.progress.hide()
                     self.btn_install.set_sensitive(True)
                     self.btn_close.set_label("Later")
                     self.lbl_status.set_text(f"Install failed: {exc}")
@@ -2535,7 +2600,20 @@ class TrayApp:
         self._setup_tray()
         self._update_shortcut_labels()
 
-        if open_on_start:
+        if Store.locked or Store.load_error:
+            msg = Store.load_error or "Store locked; saving paused."
+            GLib.idle_add(lambda: (self.popup.show_status_message(msg, is_error=True), False)[1])
+        elif Store.unreadable_lines:
+            n = len(Store.unreadable_lines)
+            GLib.idle_add(
+                lambda: (
+                    self.popup.show_status_message(
+                        f"{n} entry(ies) unreadable; preserved on disk.", is_error=True
+                    ),
+                    False,
+                )[1]
+            )
+        elif open_on_start:
             GLib.idle_add(lambda: (self.popup.show_popup(), False)[1])
 
         # Check for updates 15s after startup, then every 12h
@@ -2762,6 +2840,8 @@ class TrayApp:
         label = f"Shortcut ({sc})..."
         self.item_shortcut.set_label(label)
         tip = f"{APP_NAME} ({sc})" if self.hotkey.current.is_valid else APP_NAME
+        if KeyringProvider._backend == "keyfile":
+            tip += " [local keyfile]"
         if self._sni is not None:
             self._sni.update_item(self._MENU_SHORTCUT_ID, label=label)
             self._sni.set_tooltip(tip)

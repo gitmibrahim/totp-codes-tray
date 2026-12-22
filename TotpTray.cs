@@ -20,7 +20,10 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Security;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -99,12 +102,18 @@ static class Startup
 
     public static void Set(bool on)
     {
-        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+        try
         {
-            if (k == null) return;
-            if (on) k.SetValue(ValueName, "\"" + Application.ExecutablePath + "\"");
-            else k.DeleteValue(ValueName, false);
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+            {
+                if (k == null) return;
+                if (on) k.SetValue(ValueName, "\"" + Application.ExecutablePath + "\"");
+                else k.DeleteValue(ValueName, false);
+            }
         }
+        catch (UnauthorizedAccessException) { }
+        catch (SecurityException) { }
+        catch (IOException) { }
     }
 
     // The earlier PowerShell version started itself through a Startup-folder shortcut.
@@ -214,11 +223,53 @@ class Account
     public DateTime CopiedUntil = DateTime.MinValue;
 }
 
-// Secrets are encrypted with Windows DPAPI (current user), so the file is useless on any
-// other account or machine. One line per account: name <TAB> base64(encrypted key).
+// Secrets (and in v2, account names too) are encrypted with Windows DPAPI (current user),
+// so the file is useless on any other account or machine.
+// v2 line format:  #v2 <TAB> base64(DPAPI(utf8(name + "\t" + key)))
+// Legacy v1 line:  name <TAB> base64(DPAPI(utf8(key)))
 static class Store
 {
     static readonly byte[] Entropy = Encoding.UTF8.GetBytes("TOTP Codes Tray");
+    public static readonly List<string> UnreadableLines = new List<string>();
+    public static string LoadError;
+
+    public static void EnsurePrivateDataDir()
+    {
+        Directory.CreateDirectory(Paths.DataDir);
+        try
+        {
+            WindowsIdentity id = WindowsIdentity.GetCurrent();
+            if (id != null && id.User != null)
+            {
+                DirectoryInfo di = new DirectoryInfo(Paths.DataDir);
+                DirectorySecurity ds = new DirectorySecurity();
+                ds.SetAccessRuleProtection(true, false);
+                ds.AddAccessRule(new FileSystemAccessRule(
+                    id.User,
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                ds.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                di.SetAccessControl(ds);
+            }
+        }
+        catch (UnauthorizedAccessException) { }
+        catch (PlatformNotSupportedException) { }
+        catch (IOException) { }
+        catch (SecurityException) { }
+    }
+
+    public static string SanitizeName(string s)
+    {
+        if (s == null) return "";
+        return s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+    }
 
     public static Account Make(string name, string key)
     {
@@ -232,33 +283,88 @@ static class Store
     public static List<Account> Load()
     {
         List<Account> list = new List<Account>();
+        UnreadableLines.Clear();
+        LoadError = null;
         if (!File.Exists(Paths.StoreFile)) return list;
-        foreach (string line in File.ReadAllLines(Paths.StoreFile))
+        string[] lines;
+        try
         {
+            lines = File.ReadAllLines(Paths.StoreFile, Encoding.UTF8);
+        }
+        catch (IOException ex)
+        {
+            LoadError = ex.Message;
+            return list;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            LoadError = ex.Message;
+            return list;
+        }
+
+        foreach (string line in lines)
+        {
+            if (string.IsNullOrEmpty(line)) continue;
             int tab = line.IndexOf('\t');
-            if (tab <= 0) continue;
+            if (tab <= 0)
+            {
+                UnreadableLines.Add(line);
+                continue;
+            }
+            string prefix = line.Substring(0, tab);
+            string payload = line.Substring(tab + 1);
             try
             {
                 byte[] clear = ProtectedData.Unprotect(
-                    Convert.FromBase64String(line.Substring(tab + 1)), Entropy, DataProtectionScope.CurrentUser);
-                list.Add(Make(line.Substring(0, tab), Encoding.UTF8.GetString(clear)));
+                    Convert.FromBase64String(payload), Entropy, DataProtectionScope.CurrentUser);
+                string text = Encoding.UTF8.GetString(clear);
+                if (prefix == "#v2")
+                {
+                    int sep = text.IndexOf('\t');
+                    if (sep <= 0) { UnreadableLines.Add(line); continue; }
+                    list.Add(Make(SanitizeName(text.Substring(0, sep)), text.Substring(sep + 1)));
+                }
+                else
+                {
+                    list.Add(Make(SanitizeName(prefix), text));
+                }
             }
-            catch (CryptographicException) { }
-            catch (FormatException) { }
+            catch (CryptographicException) { UnreadableLines.Add(line); }
+            catch (FormatException) { UnreadableLines.Add(line); }
         }
         return list;
     }
 
     public static void Save(List<Account> list)
     {
-        Directory.CreateDirectory(Paths.DataDir);
+        if (LoadError != null)
+            throw new IOException("Refusing to overwrite unreadable store: " + LoadError);
+
+        EnsurePrivateDataDir();
         List<string> lines = new List<string>();
         foreach (Account a in list)
         {
-            byte[] enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(a.Key), Entropy, DataProtectionScope.CurrentUser);
-            lines.Add(a.Name + "\t" + Convert.ToBase64String(enc));
+            string plain = SanitizeName(a.Name) + "\t" + a.Key;
+            byte[] enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(plain), Entropy, DataProtectionScope.CurrentUser);
+            lines.Add("#v2\t" + Convert.ToBase64String(enc));
         }
-        File.WriteAllLines(Paths.StoreFile, lines.ToArray());
+        // Preserve any unreadable entries verbatim so a transient failure never purges secrets.
+        foreach (string bad in UnreadableLines)
+            lines.Add(bad);
+
+        string target = Paths.StoreFile;
+        string tmp = target + ".tmp";
+        string bak = target + ".bak";
+        byte[] content = Encoding.UTF8.GetBytes(string.Join("\r\n", lines.ToArray()) + (lines.Count > 0 ? "\r\n" : ""));
+        using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        {
+            fs.Write(content, 0, content.Length);
+            fs.Flush(true);
+        }
+        if (File.Exists(target))
+            File.Replace(tmp, target, bak, true);
+        else
+            File.Move(tmp, target);
     }
 
     public static bool Has(List<Account> list, string name)
@@ -282,8 +388,8 @@ static class Store
             try
             {
                 Match m = rx.Match(File.ReadAllText(f));
-                string name = Path.GetFileName(f);
-                if (!m.Success || Has(list, name)) continue;
+                string name = SanitizeName(Path.GetFileName(f));
+                if (!m.Success || string.IsNullOrEmpty(name) || Has(list, name)) continue;
                 list.Add(Make(name, Totp.Normalize(m.Groups[1].Value)));
                 added++;
             }
@@ -319,7 +425,7 @@ static class OtpImport
         List<Account> seen = new List<Account>(existing);
         foreach (Match m in matches)
         {
-            string url = m.Value.Trim();
+            string url = m.Value.Trim().TrimEnd(',', ';', ')', ']');
             if (url.StartsWith("otpauth-migration://", StringComparison.OrdinalIgnoreCase))
             {
                 try { ParseMigrationUrl(url, seen, batch); }
@@ -381,8 +487,7 @@ static class OtpImport
 
     static string SanitizeName(string s)
     {
-        if (s == null) return "";
-        return s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return Store.SanitizeName(s);
     }
 
     static Dictionary<string, string> ParseQuery(string query)
@@ -474,8 +579,9 @@ static class OtpImport
             int wire = (int)(tag & 7);
             if (field == 1 && wire == 2)
             {
-                int len = (int)ReadVarint(buf, ref pos);
-                if (len < 0 || pos + len > buf.Length) throw new FormatException("Truncated otp_parameters");
+                ulong len64 = ReadVarint(buf, ref pos);
+                if (len64 > (ulong)(buf.Length - pos)) throw new FormatException("Truncated otp_parameters");
+                int len = (int)len64;
                 ParseOtpParameters(buf, pos, pos + len, seen, batch);
                 pos += len;
             }
@@ -510,7 +616,7 @@ static class OtpImport
             else SkipField(buf, ref pos, wire, end);
         }
 
-        if (type == 1 || (algorithm != 0 && algorithm != 1) || (digits != 0 && digits != 1))
+        if ((type != 0 && type != 2) || (algorithm != 0 && algorithm != 1) || (digits != 0 && digits != 1))
         {
             batch.Unsupported++;
             return;
@@ -541,8 +647,9 @@ static class OtpImport
 
     static byte[] ReadBytes(byte[] buf, ref int pos, int limit)
     {
-        int len = (int)ReadVarint(buf, ref pos);
-        if (len < 0 || pos + len > limit) throw new FormatException("Truncated bytes");
+        ulong len64 = ReadVarint(buf, ref pos);
+        if (len64 > (ulong)(limit - pos)) throw new FormatException("Truncated bytes");
+        int len = (int)len64;
         byte[] outBytes = new byte[len];
         Buffer.BlockCopy(buf, pos, outBytes, 0, len);
         pos += len;
@@ -557,9 +664,9 @@ static class OtpImport
     static void SkipField(byte[] buf, ref int pos, int wire, int limit)
     {
         if (wire == 0) ReadVarint(buf, ref pos);
-        else if (wire == 1) { if (pos + 8 > limit) throw new FormatException(); pos += 8; }
-        else if (wire == 2) { int len = (int)ReadVarint(buf, ref pos); if (len < 0 || pos + len > limit) throw new FormatException(); pos += len; }
-        else if (wire == 5) { if (pos + 4 > limit) throw new FormatException(); pos += 4; }
+        else if (wire == 1) { if (limit - pos < 8) throw new FormatException(); pos += 8; }
+        else if (wire == 2) { ulong len64 = ReadVarint(buf, ref pos); if (len64 > (ulong)(limit - pos)) throw new FormatException(); pos += (int)len64; }
+        else if (wire == 5) { if (limit - pos < 4) throw new FormatException(); pos += 4; }
         else throw new FormatException("Unsupported protobuf wire type");
     }
 }
@@ -1933,7 +2040,16 @@ static class Art
                 g.Clear(Color.Transparent);
                 DrawLabel(g, new Rectangle(0, 0, s, s), lightTaskbar ? Color.FromArgb(24, 24, 24) : Color.White);
             }
-            return (Icon)Icon.FromHandle(bmp.GetHicon()).Clone();
+            IntPtr hIcon = bmp.GetHicon();
+            try
+            {
+                using (Icon temp = Icon.FromHandle(hIcon))
+                    return (Icon)temp.Clone();
+            }
+            finally
+            {
+                Win32.DestroyIcon(hIcon);
+            }
         }
     }
 
@@ -2164,6 +2280,12 @@ class CodeList : Panel
                 using (Pen sep = new Pen(Pal.Border))
                     g.DrawLine(sep, 0, y + RowH - 1, RowW, y + RowH - 1);
             }
+        }
+
+        if (Focused)
+        {
+            using (Pen focusPen = new Pen(Pal.Blue, 2f))
+                g.DrawRectangle(focusPen, 1, 1, Width - 2, Height - 2);
         }
 
         int totalH = Items.Count * RowH;
@@ -2448,6 +2570,9 @@ static class Win32
     public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
+    public static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll")]
     public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
     public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -2689,6 +2814,65 @@ class HotKeyManager : IDisposable
     public void Dispose() { Clear(); }
 }
 
+// ---------------------------------------------------------------- clipboard privacy helper
+
+static class SafeClipboard
+{
+    static readonly System.Windows.Forms.Timer ClearTimer = new System.Windows.Forms.Timer();
+    static string lastSensitive;
+    static bool hookInstalled;
+
+    public static void SetSensitive(string text, int clearAfterSeconds)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        try
+        {
+            DataObject data = new DataObject();
+            data.SetData(DataFormats.UnicodeText, true, text);
+            data.SetData(DataFormats.Text, true, text);
+            // Exclude from Windows 10/11 Clipboard History (Win+V), Cloud Clipboard Sync, and monitors.
+            data.SetData("ExcludeClipboardContentFromMonitorProcessing", false, new MemoryStream(new byte[] { 0, 0, 0, 0 }));
+            data.SetData("CanIncludeInClipboardHistory", false, BitConverter.GetBytes(0));
+            data.SetData("CanUploadToCloudClipboard", false, BitConverter.GetBytes(0));
+            Clipboard.SetDataObject(data, true);
+        }
+        catch (ExternalException)
+        {
+            try { Clipboard.SetText(text); } catch (ExternalException) { }
+        }
+
+        lastSensitive = text;
+        if (!hookInstalled)
+        {
+            hookInstalled = true;
+            ClearTimer.Tick += delegate
+            {
+                ClearTimer.Stop();
+                ClearIfStillMatching();
+            };
+        }
+        ClearTimer.Stop();
+        if (clearAfterSeconds > 0)
+        {
+            ClearTimer.Interval = clearAfterSeconds * 1000;
+            ClearTimer.Start();
+        }
+    }
+
+    static void ClearIfStillMatching()
+    {
+        string expected = lastSensitive;
+        lastSensitive = null;
+        if (string.IsNullOrEmpty(expected)) return;
+        try
+        {
+            if (Clipboard.ContainsText() && string.Equals(Clipboard.GetText(), expected, StringComparison.Ordinal))
+                Clipboard.Clear();
+        }
+        catch (ExternalException) { }
+    }
+}
+
 // ---------------------------------------------------------------- the popup window
 
 class PopupForm : Form
@@ -2725,7 +2909,7 @@ class PopupForm : Form
     string typeAhead = "";
     DateTime typeAheadTime = DateTime.MinValue;
 
-    public int LastHideTick;
+    public DateTime LastHideUtc = DateTime.MinValue;
     public event Action ImportRequested;
     public event Action ExportRequested;
     public event Action CameraScanRequested;
@@ -2744,6 +2928,8 @@ class PopupForm : Form
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
 
+        header.TabIndex = 0;
+        header.TabStop = false;
         Controls.Add(header);
 
         btnUpdate.Text = "Update";
@@ -2752,8 +2938,12 @@ class PopupForm : Form
         btnUpdate.FlatAppearance.BorderSize = 0;
         btnUpdate.ForeColor = Color.White;
         btnUpdate.Cursor = Cursors.Hand;
-        btnUpdate.TabStop = false;
+        btnUpdate.TabStop = true;
+        btnUpdate.TabIndex = 0;
         btnUpdate.Visible = false;
+        btnUpdate.Paint += PaintFocusRing;
+        btnUpdate.GotFocus += delegate { btnUpdate.Invalidate(); };
+        btnUpdate.LostFocus += delegate { btnUpdate.Invalidate(); };
         btnUpdate.Click += delegate { HidePopup(false); if (UpdateRequested != null) UpdateRequested(); };
         header.Controls.Add(btnUpdate);
         tip.SetToolTip(btnUpdate, "Install available update...");
@@ -2762,8 +2952,11 @@ class PopupForm : Form
         btnImport.FlatStyle = FlatStyle.Flat;
         btnImport.FlatAppearance.BorderSize = 0;
         btnImport.Cursor = Cursors.Hand;
-        btnImport.TabStop = false;
+        btnImport.TabStop = true;
+        btnImport.TabIndex = 1;
         btnImport.Paint += PaintImportButton;
+        btnImport.GotFocus += delegate { btnImport.Invalidate(); };
+        btnImport.LostFocus += delegate { btnImport.Invalidate(); };
         btnImport.Click += delegate { HidePopup(false); if (ImportRequested != null) ImportRequested(); };
         header.Controls.Add(btnImport);
         tip.SetToolTip(btnImport, "Import accounts (URL or QR code)...");
@@ -2772,8 +2965,11 @@ class PopupForm : Form
         btnExport.FlatStyle = FlatStyle.Flat;
         btnExport.FlatAppearance.BorderSize = 0;
         btnExport.Cursor = Cursors.Hand;
-        btnExport.TabStop = false;
+        btnExport.TabStop = true;
+        btnExport.TabIndex = 2;
         btnExport.Paint += PaintExportButton;
+        btnExport.GotFocus += delegate { btnExport.Invalidate(); };
+        btnExport.LostFocus += delegate { btnExport.Invalidate(); };
         btnExport.Click += delegate { HidePopup(false); if (ExportRequested != null) ExportRequested(); };
         header.Controls.Add(btnExport);
         tip.SetToolTip(btnExport, "Export accounts...");
@@ -2782,10 +2978,13 @@ class PopupForm : Form
         list.RowActivated += delegate(Account a) { CopyAccount(a); };
         list.KeyCharTyped += HandleTypeAheadChar;
         list.UserClicked += ResetTypeAhead;
-        list.TabIndex = 0;
+        list.GotFocus += delegate { list.Invalidate(); };
+        list.LostFocus += delegate { list.Invalidate(); };
+        list.TabIndex = 1;
         Controls.Add(list);
 
-        footer.TabIndex = 1;
+        footer.TabIndex = 2;
+        footer.TabStop = false;
         Controls.Add(footer);
 
         status.AutoSize = false;
@@ -2797,15 +2996,18 @@ class PopupForm : Form
         btnQrScan.FlatStyle = FlatStyle.Flat;
         btnQrScan.FlatAppearance.BorderSize = 0;
         btnQrScan.Cursor = Cursors.Hand;
-        btnQrScan.TabStop = false;
+        btnQrScan.TabStop = true;
+        btnQrScan.TabIndex = 0;
         btnQrScan.SetBounds(CodeList.RowW - 36, 6, 26, 26);
         btnQrScan.Paint += PaintQrScanIcon;
+        btnQrScan.GotFocus += delegate { btnQrScan.Invalidate(); };
+        btnQrScan.LostFocus += delegate { btnQrScan.Invalidate(); };
         btnQrScan.Click += delegate { HidePopup(false); if (CameraScanRequested != null) CameraScanRequested(); };
         footer.Controls.Add(btnQrScan);
         tip.SetToolTip(btnQrScan, "Scan QR code with camera");
 
-        ConfigureInput(tbName, "Name", 10, 88, 0);
-        ConfigureInput(tbKey, "Key", 104, 110, 1);
+        ConfigureInput(tbName, "Name", 10, 88, 1);
+        ConfigureInput(tbKey, "Key", 104, 110, 2);
 
         btnAdd.Text = "Add";
         btnAdd.Font = Fonts.Name;
@@ -2813,8 +3015,12 @@ class PopupForm : Form
         btnAdd.FlatAppearance.BorderSize = 0;
         btnAdd.ForeColor = Color.White;
         btnAdd.Cursor = Cursors.Hand;
-        btnAdd.TabIndex = 2;
+        btnAdd.TabStop = true;
+        btnAdd.TabIndex = 3;
         btnAdd.SetBounds(220, 39, 48, tbName.Height + 2);
+        btnAdd.Paint += PaintFocusRing;
+        btnAdd.GotFocus += delegate { btnAdd.Invalidate(); };
+        btnAdd.LostFocus += delegate { btnAdd.Invalidate(); };
         btnAdd.Click += delegate { AddAccount(); };
         footer.Controls.Add(btnAdd);
 
@@ -2897,6 +3103,18 @@ class PopupForm : Form
     static readonly TextFormatFlags HeaderBtnFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
 
+    void PaintFocusRing(object sender, PaintEventArgs e)
+    {
+        Control c = sender as Control;
+        if (c == null || !c.Focused) return;
+        Color ring = (c == btnUpdate || c == btnAdd) ? Color.White : pal.Blue;
+        using (Pen p = new Pen(ring, 1.5f))
+        {
+            p.DashStyle = DashStyle.Dot;
+            e.Graphics.DrawRectangle(p, 1, 1, c.Width - 3, c.Height - 3);
+        }
+    }
+
     void PaintImportButton(object sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
@@ -2925,6 +3143,7 @@ class PopupForm : Form
         }
         TextRenderer.DrawText(g, "Import", Fonts.Small,
             new Rectangle(25, 0, btnImport.Width - 27, btnImport.Height), pal.Blue, HeaderBtnFlags);
+        PaintFocusRing(sender, e);
     }
 
     // Export icon: crisp 45-degree up-right pointing arrow emerging from an open box
@@ -2957,6 +3176,7 @@ class PopupForm : Form
         }
         TextRenderer.DrawText(g, "Export", Fonts.Small,
             new Rectangle(25, 0, btnExport.Width - 27, btnExport.Height), pal.Blue, HeaderBtnFlags);
+        PaintFocusRing(sender, e);
     }
 
     // Quick QR camera scan icon: viewfinder corner brackets with miniature QR finder squares
@@ -2995,6 +3215,7 @@ class PopupForm : Form
             g.FillRectangle(b, cx + 1, cy + 1, 2, 2);
             g.FillRectangle(b, cx + 3, cy + 3, 2, 2);
         }
+        PaintFocusRing(sender, e);
     }
 
     void SetStatus(string text, bool error, bool ok)
@@ -3051,8 +3272,7 @@ class PopupForm : Form
     bool CopyAccount(Account a)
     {
         if (a == null || string.IsNullOrEmpty(a.Code)) return false;
-        try { Clipboard.SetDataObject(a.Code, true); }
-        catch (ExternalException) { try { Clipboard.SetText(a.Code); } catch (ExternalException) { } }
+        SafeClipboard.SetSensitive(a.Code, 30);
         a.CopiedUntil = DateTime.UtcNow.AddSeconds(1.3);
         list.Invalidate();
         return true;
@@ -3221,7 +3441,7 @@ class PopupForm : Form
         StopMouseHook();
         timer.Stop();
         Hide();
-        LastHideTick = Environment.TickCount;
+        LastHideUtc = DateTime.UtcNow;
         IntPtr target = prevForeground;
         prevForeground = IntPtr.Zero;
         if (restoreFocus && target != IntPtr.Zero && target != Handle && Win32.IsWindow(target))
@@ -3351,7 +3571,7 @@ class PopupForm : Form
             {
                 if (HandleTypeAheadBackspace()) return true;
             }
-            if (keyData == Keys.Tab)
+            if (keyData == Keys.Tab || keyData == (Keys.Tab | Keys.Shift))
             {
                 ResetTypeAhead();
             }
@@ -3936,11 +4156,12 @@ class CameraQrForm : Form
     List<CameraDevice> devices = new List<CameraDevice>();
     Bitmap currentFrame;
     string errorMessage;
-    bool decoding;
+    volatile bool decoding;
     bool closing;
     bool found;
     bool loadingDevices;
-    int lastScanTick;
+    DateTime lastScanUtc = DateTime.MinValue;
+    System.Windows.Forms.Timer doneTimer;
 
     public string ScannedText;
 
@@ -4147,7 +4368,7 @@ class CameraQrForm : Form
             capture.Start(devices[idx]);
             lblStatus.Text = "Hold QR in frame (tilt slightly to avoid glare).";
             lblStatus.ForeColor = pal.Muted;
-            lastScanTick = Environment.TickCount;
+            lastScanUtc = DateTime.UtcNow;
             frameTimer.Start();
         }
         catch (Exception ex)
@@ -4191,10 +4412,10 @@ class CameraQrForm : Form
         if (old != null) old.Dispose();
         preview.Invalidate();
 
-        int now = Environment.TickCount;
-        if (!decoding && (now - lastScanTick) >= 160)
+        DateTime now = DateTime.UtcNow;
+        if (!decoding && (now - lastScanUtc).TotalMilliseconds >= 160.0)
         {
-            lastScanTick = now;
+            lastScanUtc = now;
             decoding = true;
             Bitmap scanCopy = (Bitmap)frame.Clone();
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -4217,15 +4438,20 @@ class CameraQrForm : Form
                         lblStatus.ForeColor = pal.Green;
                         preview.Invalidate();
 
-                        System.Windows.Forms.Timer done = new System.Windows.Forms.Timer();
-                        done.Interval = 220;
-                        done.Tick += delegate
+                        if (doneTimer != null) { doneTimer.Stop(); doneTimer.Dispose(); }
+                        doneTimer = new System.Windows.Forms.Timer();
+                        doneTimer.Interval = 220;
+                        doneTimer.Tick += delegate
                         {
-                            done.Stop();
-                            done.Dispose();
-                            if (!IsDisposed) { DialogResult = DialogResult.OK; Close(); }
+                            if (doneTimer != null)
+                            {
+                                doneTimer.Stop();
+                                doneTimer.Dispose();
+                                doneTimer = null;
+                            }
+                            if (!IsDisposed && !closing) { DialogResult = DialogResult.OK; Close(); }
                         };
-                        done.Start();
+                        doneTimer.Start();
                     }));
                 }
                 catch (InvalidOperationException) { decoding = false; }
@@ -4309,6 +4535,7 @@ class CameraQrForm : Form
     void Shutdown()
     {
         closing = true;
+        if (doneTimer != null) { doneTimer.Stop(); doneTimer.Dispose(); doneTimer = null; }
         CloseBackdrop();
         ShutdownCamera();
         CameraCapture.ReleaseDevices(devices);
@@ -4418,22 +4645,6 @@ class ImportForm : Form
         Controls.Add(btnCancel);
 
         CancelButton = btnCancel;
-
-        try
-        {
-            if (Clipboard.ContainsText())
-            {
-                string clip = Clipboard.GetText();
-                if (clip != null && (clip.IndexOf("otpauth-migration://", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                     clip.IndexOf("otpauth://", StringComparison.OrdinalIgnoreCase) >= 0))
-                {
-                    tbUrls.Text = clip.Trim();
-                    tbUrls.SelectAll();
-                }
-            }
-        }
-        catch (ExternalException) { }
-
         UpdatePreview();
     }
 
@@ -4556,12 +4767,23 @@ class ImportForm : Form
         InsertDecodedText(decoded);
     }
 
+    static bool ContainsExactLine(string text, string target)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        string[] lines = text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string line in lines)
+        {
+            if (string.Equals(line.Trim(), target, StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
     void InsertDecodedText(string decoded)
     {
         string clean = decoded.Trim();
         if (string.IsNullOrWhiteSpace(tbUrls.Text))
             tbUrls.Text = clean;
-        else if (tbUrls.Text.IndexOf(clean, StringComparison.Ordinal) < 0)
+        else if (!ContainsExactLine(tbUrls.Text, clean))
             tbUrls.Text = tbUrls.Text.TrimEnd() + "\r\n" + clean;
 
         tbUrls.SelectionStart = tbUrls.Text.Length;
@@ -4768,9 +4990,8 @@ class ExportForm : Form
     void CopyOutput()
     {
         if (string.IsNullOrEmpty(tbOut.Text)) return;
-        try { Clipboard.SetDataObject(tbOut.Text, true); }
-        catch (ExternalException) { try { Clipboard.SetText(tbOut.Text); } catch (ExternalException) { } }
-        lblStatus.Text = "Copied export link(s) to clipboard.";
+        SafeClipboard.SetSensitive(tbOut.Text, 60);
+        lblStatus.Text = "Copied export link(s) to clipboard (auto-clears in 60s).";
         lblStatus.ForeColor = pal.Green;
     }
 
@@ -4993,18 +5214,178 @@ class ShortcutForm : Form
     }
 }
 
-// ---------------------------------------------------------------- auto-update (GitHub Releases + master fallback)
+// ---------------------------------------------------------------- auto-update (GitHub Releases + SHA-256 verification)
 
 class UpdateInfo
 {
     public Version RemoteVersion;
     public string Tag;
     public string DownloadUrl;
+    public string ChecksumsUrl;
     public string FileName;
     public long SizeBytes;
     public string ReleaseNotes;
     public string SourceLabel;
     public bool IsInstaller;
+}
+
+static class MiniJson
+{
+    public static object Parse(string json)
+    {
+        if (string.IsNullOrEmpty(json)) return null;
+        int idx = 0;
+        SkipWs(json, ref idx);
+        return ParseValue(json, ref idx, 0);
+    }
+
+    static void SkipWs(string s, ref int i)
+    {
+        while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    }
+
+    static object ParseValue(string s, ref int i, int depth)
+    {
+        if (depth > 32) throw new FormatException("JSON nesting too deep");
+        SkipWs(s, ref i);
+        if (i >= s.Length) return null;
+        char c = s[i];
+        if (c == '{') return ParseObject(s, ref i, depth + 1);
+        if (c == '[') return ParseArray(s, ref i, depth + 1);
+        if (c == '"') return ParseString(s, ref i);
+        if (c == 't' && MatchLit(s, ref i, "true")) return true;
+        if (c == 'f' && MatchLit(s, ref i, "false")) return false;
+        if (c == 'n' && MatchLit(s, ref i, "null")) return null;
+        return ParseNumber(s, ref i);
+    }
+
+    static bool MatchLit(string s, ref int i, string lit)
+    {
+        if (i + lit.Length <= s.Length && string.Compare(s, i, lit, 0, lit.Length, StringComparison.Ordinal) == 0)
+        {
+            i += lit.Length;
+            return true;
+        }
+        return false;
+    }
+
+    static Dictionary<string, object> ParseObject(string s, ref int i, int depth)
+    {
+        Dictionary<string, object> map = new Dictionary<string, object>(StringComparer.Ordinal);
+        i++; // '{'
+        SkipWs(s, ref i);
+        if (i < s.Length && s[i] == '}') { i++; return map; }
+        while (i < s.Length)
+        {
+            SkipWs(s, ref i);
+            if (i >= s.Length || s[i] != '"') break;
+            string key = ParseString(s, ref i);
+            SkipWs(s, ref i);
+            if (i >= s.Length || s[i] != ':') break;
+            i++;
+            object val = ParseValue(s, ref i, depth);
+            map[key] = val;
+            SkipWs(s, ref i);
+            if (i < s.Length && s[i] == ',') { i++; continue; }
+            if (i < s.Length && s[i] == '}') { i++; break; }
+            break;
+        }
+        return map;
+    }
+
+    static List<object> ParseArray(string s, ref int i, int depth)
+    {
+        List<object> list = new List<object>();
+        i++; // '['
+        SkipWs(s, ref i);
+        if (i < s.Length && s[i] == ']') { i++; return list; }
+        while (i < s.Length)
+        {
+            list.Add(ParseValue(s, ref i, depth));
+            SkipWs(s, ref i);
+            if (i < s.Length && s[i] == ',') { i++; continue; }
+            if (i < s.Length && s[i] == ']') { i++; break; }
+            break;
+        }
+        return list;
+    }
+
+    static string ParseString(string s, ref int i)
+    {
+        StringBuilder sb = new StringBuilder();
+        i++; // '"'
+        while (i < s.Length)
+        {
+            char c = s[i++];
+            if (c == '"') return sb.ToString();
+            if (c == '\\' && i < s.Length)
+            {
+                char n = s[i++];
+                if (n == '"') sb.Append('"');
+                else if (n == '\\') sb.Append('\\');
+                else if (n == '/') sb.Append('/');
+                else if (n == 'n') sb.Append('\n');
+                else if (n == 'r') sb.Append('\r');
+                else if (n == 't') sb.Append('\t');
+                else if (n == 'b') sb.Append('\b');
+                else if (n == 'f') sb.Append('\f');
+                else if (n == 'u' && i + 4 <= s.Length)
+                {
+                    string hex = s.Substring(i, 4);
+                    int code;
+                    if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out code))
+                    {
+                        sb.Append((char)code);
+                        i += 4;
+                    }
+                    else sb.Append("\\u");
+                }
+                else sb.Append(n);
+            }
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    static object ParseNumber(string s, ref int i)
+    {
+        int start = i;
+        while (i < s.Length && "0123456789+-.eE".IndexOf(s[i]) >= 0) i++;
+        if (i == start) { i++; return null; }
+        string tok = s.Substring(start, i - start);
+        long lv;
+        if (long.TryParse(tok, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out lv))
+            return lv;
+        double dv;
+        if (double.TryParse(tok, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv))
+            return dv;
+        return null;
+    }
+
+    public static string GetString(Dictionary<string, object> d, string key)
+    {
+        object v;
+        if (d != null && d.TryGetValue(key, out v) && v is string) return (string)v;
+        return null;
+    }
+
+    public static bool GetBool(Dictionary<string, object> d, string key)
+    {
+        object v;
+        if (d != null && d.TryGetValue(key, out v) && v is bool) return (bool)v;
+        return false;
+    }
+
+    public static long GetLong(Dictionary<string, object> d, string key)
+    {
+        object v;
+        if (d != null && d.TryGetValue(key, out v))
+        {
+            if (v is long) return (long)v;
+            if (v is double) return (long)(double)v;
+        }
+        return 0;
+    }
 }
 
 static class Updater
@@ -5013,9 +5394,16 @@ static class Updater
     public const string RepoName = "totp-codes-tray";
     const string LatestReleaseApi = "https://api.github.com/repos/" + RepoOwner + "/" + RepoName + "/releases/latest";
     const string ReleasesListApi = "https://api.github.com/repos/" + RepoOwner + "/" + RepoName + "/releases?per_page=30";
-    const string MasterSourceUrl = "https://raw.githubusercontent.com/" + RepoOwner + "/" + RepoName + "/master/TotpTray.cs";
-    const string MasterSetupUrl = "https://raw.githubusercontent.com/" + RepoOwner + "/" + RepoName + "/master/dist/TOTPCodesTraySetup.exe";
     const string UserAgent = "TOTP-Codes-Tray-Updater";
+
+    static readonly string[] AllowedHosts = new string[]
+    {
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    };
 
     static Updater()
     {
@@ -5025,6 +5413,19 @@ static class Updater
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
         }
         catch (NotSupportedException) { }
+    }
+
+    public static bool IsAllowedHttpsUrl(string url)
+    {
+        Uri uri;
+        if (string.IsNullOrEmpty(url) || !Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+        string host = uri.Host ?? "";
+        for (int i = 0; i < AllowedHosts.Length; i++)
+        {
+            if (string.Equals(host, AllowedHosts[i], StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     }
 
     public static Version CurrentVersion()
@@ -5064,21 +5465,47 @@ static class Updater
 
     static HttpWebRequest CreateRequest(string url, int timeoutMs)
     {
+        if (!IsAllowedHttpsUrl(url))
+            throw new InvalidOperationException("Refusing untrusted update URL.");
         HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
         req.UserAgent = UserAgent;
         req.Timeout = timeoutMs;
         req.ReadWriteTimeout = timeoutMs;
-        req.AllowAutoRedirect = true;
+        req.AllowAutoRedirect = false; // validated manually per hop
         return req;
+    }
+
+    static HttpWebResponse GetResponseValidated(string url, int timeoutMs)
+    {
+        string cur = url;
+        for (int hop = 0; hop < 6; hop++)
+        {
+            HttpWebRequest req = CreateRequest(cur, timeoutMs);
+            HttpWebResponse resp = (HttpWebResponse)req.GetResponse();
+            int code = (int)resp.StatusCode;
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+            {
+                string loc = resp.Headers["Location"];
+                resp.Close();
+                if (string.IsNullOrEmpty(loc))
+                    throw new InvalidOperationException("Redirect missing Location header.");
+                Uri nextUri;
+                if (!Uri.TryCreate(new Uri(cur), loc, out nextUri) || !IsAllowedHttpsUrl(nextUri.AbsoluteUri))
+                    throw new InvalidOperationException("Refusing redirect to untrusted URL.");
+                cur = nextUri.AbsoluteUri;
+                continue;
+            }
+            return resp;
+        }
+        throw new InvalidOperationException("Too many redirects while contacting GitHub.");
     }
 
     static string FetchText(string url, out int statusCode)
     {
         statusCode = 0;
-        HttpWebRequest req = CreateRequest(url, 12000);
         try
         {
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (HttpWebResponse resp = GetResponseValidated(url, 12000))
             {
                 statusCode = (int)resp.StatusCode;
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
@@ -5096,20 +5523,15 @@ static class Updater
     public static UpdateInfo CheckForUpdate()
     {
         Version current = CurrentVersion();
-
-        // 1. Prefer official GitHub Releases
         int status = 0;
-        bool hasAnyRelease = false;
         try
         {
             string json = FetchText(LatestReleaseApi, out status);
-            hasAnyRelease = true;
             UpdateInfo rel = ParseReleaseJson(json);
             if (rel != null && rel.RemoteVersion != null && !string.IsNullOrEmpty(rel.DownloadUrl))
                 return rel.RemoteVersion > current ? rel : null;
 
             // Latest release may be platform-specific (e.g. Linux-only .deb with no .exe asset).
-            // Scan recent releases to find the newest non-draft, non-prerelease Windows build.
             int listStatus = 0;
             string listJson = FetchText(ReleasesListApi, out listStatus);
             UpdateInfo best = ParseLatestWindowsReleaseFromList(listJson);
@@ -5118,65 +5540,29 @@ static class Updater
         }
         catch (WebException)
         {
-            // Fall back to master branch when no release exists yet (404)
-            if (status != 404 || hasAnyRelease) throw;
-        }
-
-        // 2. Fallback: check AssemblyVersion in master/TotpTray.cs + dist/TOTPCodesTraySetup.exe
-        int srcStatus = 0;
-        string src;
-        try
-        {
-            src = FetchText(MasterSourceUrl, out srcStatus);
-        }
-        catch (WebException)
-        {
-            // Repo is private or has no published public release yet
-            if (srcStatus == 404) return null;
+            if (status == 404) return null;
             throw;
         }
-        Match m = Regex.Match(src, @"AssemblyVersion\(""([\d.]+)""\)");
-        if (!m.Success) return null;
-        Version remote = ParseVersion(m.Groups[1].Value);
-        if (remote == null || remote <= current) return null;
-
-        UpdateInfo info = new UpdateInfo();
-        info.RemoteVersion = remote;
-        info.Tag = FormatVersion(remote);
-        info.DownloadUrl = MasterSetupUrl;
-        info.FileName = "TOTPCodesTraySetup.exe";
-        info.IsInstaller = true;
-        info.SourceLabel = "GitHub (master)";
-        info.ReleaseNotes = "A newer build (" + info.Tag + ") is available on GitHub.";
-        return info;
+        return null;
     }
 
     public static UpdateInfo ParseLatestWindowsReleaseFromList(string json)
     {
-        if (string.IsNullOrEmpty(json)) return null;
-        int arrStart = json.IndexOf('[');
-        if (arrStart < 0) return null;
-        int arrEnd = FindMatchingBracket(json, arrStart, '[', ']');
-        if (arrEnd <= arrStart) return null;
+        List<object> arr = null;
+        try { arr = MiniJson.Parse(json) as List<object>; }
+        catch (FormatException) { return null; }
+        if (arr == null) return null;
 
         UpdateInfo best = null;
-        int idx = arrStart + 1;
-        while (idx < arrEnd)
+        foreach (object item in arr)
         {
-            int objStart = json.IndexOf('{', idx);
-            if (objStart < 0 || objStart >= arrEnd) break;
-            int objEnd = FindMatchingBracket(json, objStart, '{', '}');
-            if (objEnd < 0 || objEnd > arrEnd) break;
-            string obj = json.Substring(objStart, objEnd - objStart + 1);
-            idx = objEnd + 1;
-
-            if (ExtractTopLevelBool(obj, "draft") || ExtractTopLevelBool(obj, "prerelease"))
+            Dictionary<string, object> obj = item as Dictionary<string, object>;
+            if (obj == null) continue;
+            if (MiniJson.GetBool(obj, "draft") || MiniJson.GetBool(obj, "prerelease"))
                 continue;
-
-            UpdateInfo candidate = ParseReleaseJson(obj);
+            UpdateInfo candidate = ParseReleaseObject(obj);
             if (candidate == null || candidate.RemoteVersion == null || string.IsNullOrEmpty(candidate.DownloadUrl))
                 continue;
-
             if (best == null || candidate.RemoteVersion > best.RemoteVersion)
                 best = candidate;
         }
@@ -5185,53 +5571,56 @@ static class Updater
 
     public static UpdateInfo ParseReleaseJson(string json)
     {
-        if (string.IsNullOrEmpty(json)) return null;
-        string tag = ExtractJsonString(json, "tag_name");
+        Dictionary<string, object> obj = null;
+        try { obj = MiniJson.Parse(json) as Dictionary<string, object>; }
+        catch (FormatException) { return null; }
+        return ParseReleaseObject(obj);
+    }
+
+    static UpdateInfo ParseReleaseObject(Dictionary<string, object> obj)
+    {
+        if (obj == null) return null;
+        if (MiniJson.GetBool(obj, "draft") || MiniJson.GetBool(obj, "prerelease")) return null;
+
+        string tag = MiniJson.GetString(obj, "tag_name");
         Version ver = ParseVersion(tag);
         if (ver == null) return null;
 
-        string body = ExtractJsonString(json, "body") ?? "";
+        string body = MiniJson.GetString(obj, "body") ?? "";
+        object assetsObj;
+        List<object> assets = (obj.TryGetValue("assets", out assetsObj) ? assetsObj as List<object> : null);
+        if (assets == null) return null;
 
-        // Scan assets array for installer exe (prefer Setup), fallback to any .exe
         string bestUrl = null;
         string bestName = null;
         long bestSize = 0;
         bool bestIsSetup = false;
+        string checksumsUrl = null;
 
-        int assetsPos = json.IndexOf("\"assets\"", StringComparison.Ordinal);
-        if (assetsPos >= 0)
+        foreach (object aItem in assets)
         {
-            int arrStart = json.IndexOf('[', assetsPos);
-            int arrEnd = FindMatchingBracket(json, arrStart, '[', ']');
-            if (arrStart >= 0 && arrEnd > arrStart)
+            Dictionary<string, object> asset = aItem as Dictionary<string, object>;
+            if (asset == null) continue;
+            string name = MiniJson.GetString(asset, "name");
+            string url = MiniJson.GetString(asset, "browser_download_url");
+            long size = MiniJson.GetLong(asset, "size");
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
+            if (!IsAllowedHttpsUrl(url)) continue;
+
+            if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
             {
-                string assetsSlice = json.Substring(arrStart + 1, arrEnd - arrStart - 1);
-                int idx = 0;
-                while (idx < assetsSlice.Length)
-                {
-                    int objStart = assetsSlice.IndexOf('{', idx);
-                    if (objStart < 0) break;
-                    int objEnd = FindMatchingBracket(assetsSlice, objStart, '{', '}');
-                    if (objEnd < 0) break;
-                    string obj = assetsSlice.Substring(objStart, objEnd - objStart + 1);
-                    idx = objEnd + 1;
+                checksumsUrl = url;
+                continue;
+            }
+            if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
 
-                    string name = ExtractJsonString(obj, "name");
-                    string url = ExtractJsonString(obj, "browser_download_url");
-                    long size = ExtractJsonLong(obj, "size");
-                    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
-                    if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
-
-                    bool isSetup = name.IndexOf("setup", StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (bestUrl == null || (isSetup && !bestIsSetup))
-                    {
-                        bestUrl = url;
-                        bestName = name;
-                        bestSize = size;
-                        bestIsSetup = isSetup;
-                    }
-                }
+            bool isSetup = name.IndexOf("setup", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (bestUrl == null || (isSetup && !bestIsSetup))
+            {
+                bestUrl = url;
+                bestName = Path.GetFileName(name);
+                bestSize = size;
+                bestIsSetup = isSetup;
             }
         }
 
@@ -5241,6 +5630,7 @@ static class Updater
         info.RemoteVersion = ver;
         info.Tag = string.IsNullOrEmpty(tag) ? FormatVersion(ver) : tag;
         info.DownloadUrl = bestUrl;
+        info.ChecksumsUrl = checksumsUrl;
         info.FileName = bestName;
         info.SizeBytes = bestSize;
         info.IsInstaller = bestIsSetup;
@@ -5249,142 +5639,41 @@ static class Updater
         return info;
     }
 
-    static int FindMatchingBracket(string s, int start, char open, char close)
+    static string ComputeSha256Hex(string path)
     {
-        if (start < 0 || start >= s.Length) return -1;
-        int depth = 0;
-        bool inStr = false;
-        bool esc = false;
-        for (int i = start; i < s.Length; i++)
+        using (SHA256 sha = SHA256.Create())
+        using (FileStream fs = File.OpenRead(path))
         {
-            char c = s[i];
-            if (inStr)
-            {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-            }
-            else
-            {
-                if (c == '"') inStr = true;
-                else if (c == open) depth++;
-                else if (c == close)
-                {
-                    depth--;
-                    if (depth == 0) return i;
-                }
-            }
+            byte[] hash = sha.ComputeHash(fs);
+            StringBuilder sb = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++)
+                sb.Append(hash[i].ToString("x2"));
+            return sb.ToString();
         }
-        return -1;
     }
 
-    static bool ExtractTopLevelBool(string json, string key)
+    static string FindExpectedSha256(string sumsText, string fileName)
     {
-        if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return false;
-        int depth = 0;
-        bool inStr = false;
-        bool esc = false;
-        for (int i = 0; i < json.Length; i++)
+        if (string.IsNullOrEmpty(sumsText) || string.IsNullOrEmpty(fileName)) return null;
+        string[] lines = sumsText.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string raw in lines)
         {
-            char c = json[i];
-            if (inStr)
-            {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-                continue;
-            }
-            if (c == '{' || c == '[') { depth++; continue; }
-            if (c == '}' || c == ']') { depth--; continue; }
-            if (c == '"')
-            {
-                if (depth == 1)
-                {
-                    int endQ = i + 1;
-                    bool kEsc = false;
-                    while (endQ < json.Length)
-                    {
-                        char kc = json[endQ];
-                        if (kEsc) kEsc = false;
-                        else if (kc == '\\') kEsc = true;
-                        else if (kc == '"') break;
-                        endQ++;
-                    }
-                    if (endQ < json.Length)
-                    {
-                        string foundKey = json.Substring(i + 1, endQ - i - 1);
-                        i = endQ;
-                        if (foundKey == key)
-                        {
-                            int p = endQ + 1;
-                            while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
-                            if (p < json.Length && json[p] == ':')
-                            {
-                                p++;
-                                while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
-                                if (string.Compare(json, p, "true", 0, 4, StringComparison.Ordinal) == 0)
-                                    return true;
-                                if (string.Compare(json, p, "false", 0, 5, StringComparison.Ordinal) == 0)
-                                    return false;
-                            }
-                        }
-                        continue;
-                    }
-                }
-                inStr = true;
-            }
+            string line = raw.Trim();
+            Match m = Regex.Match(line, @"^([0-9a-fA-F]{64})\s+\*?(.+)$");
+            if (!m.Success) continue;
+            string listedName = Path.GetFileName(m.Groups[2].Value.Trim());
+            if (string.Equals(listedName, fileName, StringComparison.OrdinalIgnoreCase))
+                return m.Groups[1].Value.ToLowerInvariant();
         }
-        return false;
+        return null;
     }
 
-    static string ExtractJsonString(string json, string key)
+    static bool FixedTimeEqualsAscii(string a, string b)
     {
-        Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-        if (!m.Success) return null;
-        return UnescapeJson(m.Groups[1].Value);
-    }
-
-    static long ExtractJsonLong(string json, string key)
-    {
-        Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(\\d+)");
-        long v;
-        if (m.Success && long.TryParse(m.Groups[1].Value, out v)) return v;
-        return 0;
-    }
-
-    static string UnescapeJson(string s)
-    {
-        StringBuilder sb = new StringBuilder(s.Length);
-        for (int i = 0; i < s.Length; i++)
-        {
-            char c = s[i];
-            if (c == '\\' && i + 1 < s.Length)
-            {
-                char n = s[++i];
-                if (n == '"') sb.Append('"');
-                else if (n == '\\') sb.Append('\\');
-                else if (n == '/') sb.Append('/');
-                else if (n == 'n') sb.Append('\n');
-                else if (n == 'r') sb.Append('\r');
-                else if (n == 't') sb.Append('\t');
-                else if (n == 'b') sb.Append('\b');
-                else if (n == 'f') sb.Append('\f');
-                else if (n == 'u' && i + 4 < s.Length)
-                {
-                    string hex = s.Substring(i + 1, 4);
-                    int code;
-                    if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out code))
-                    {
-                        sb.Append((char)code);
-                        i += 4;
-                    }
-                    else sb.Append("\\u");
-                }
-                else sb.Append(n);
-            }
-            else sb.Append(c);
-        }
-        return sb.ToString();
+        if (a == null || b == null || a.Length != b.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+        return diff == 0;
     }
 
     public static bool IsValidPeFile(string path)
@@ -5405,17 +5694,24 @@ static class Updater
 
     public static string DownloadFile(UpdateInfo info, string destPath, Action<long, long> onProgress, Func<bool> isCancelled)
     {
-        if (!info.DownloadUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Refusing non-HTTPS update URL.");
+        if (!IsAllowedHttpsUrl(info.DownloadUrl))
+            throw new InvalidOperationException("Refusing untrusted update URL.");
+        if (string.IsNullOrEmpty(info.ChecksumsUrl) || !IsAllowedHttpsUrl(info.ChecksumsUrl))
+            throw new InvalidOperationException("Release is missing SHA256SUMS.txt; refusing unverified update.");
 
-        HttpWebRequest req = CreateRequest(info.DownloadUrl, 30000);
-        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+        int sumsStatus;
+        string sumsText = FetchText(info.ChecksumsUrl, out sumsStatus);
+        string expectedHash = FindExpectedSha256(sumsText, info.FileName);
+        if (string.IsNullOrEmpty(expectedHash))
+            throw new InvalidDataException("SHA256SUMS.txt does not contain a checksum for " + info.FileName + ".");
+
+        using (HttpWebResponse resp = GetResponseValidated(info.DownloadUrl, 30000))
         {
             long total = resp.ContentLength > 0 ? resp.ContentLength : info.SizeBytes;
             long downloaded = 0;
             byte[] buf = new byte[16384];
             using (Stream input = resp.GetResponseStream())
-            using (FileStream output = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (FileStream output = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 int read;
                 while ((read = input.Read(buf, 0, buf.Length)) > 0)
@@ -5434,38 +5730,42 @@ static class Updater
             try { File.Delete(destPath); } catch (IOException) { }
             throw new InvalidDataException("Downloaded file is not a valid Windows executable.");
         }
+
+        string actualHash = ComputeSha256Hex(destPath);
+        if (!FixedTimeEqualsAscii(actualHash, expectedHash))
+        {
+            try { File.Delete(destPath); } catch (IOException) { }
+            throw new InvalidDataException("SHA-256 checksum verification failed for downloaded update.");
+        }
         return destPath;
     }
 
     public static void LaunchInstallerAndExit(string tempExePath, bool isInstaller, Action exitApp)
     {
         string currentExe = Application.ExecutablePath;
-        string cmdPath = Path.Combine(Path.GetTempPath(), "totp-codes-tray-update-" + Guid.NewGuid().ToString("N") + ".cmd");
+        string tempDir = Path.GetDirectoryName(tempExePath);
 
-        StringBuilder bat = new StringBuilder();
-        bat.AppendLine("@echo off");
-        bat.AppendLine("ping 127.0.0.1 -n 2 > nul");
-        if (isInstaller)
-        {
-            bat.AppendLine("start \"\" /wait \"" + tempExePath + "\" /SILENT /NORESTART");
-            bat.AppendLine("del \"" + tempExePath + "\" > nul 2>&1");
-        }
-        else
-        {
-            bat.AppendLine("copy /Y \"" + tempExePath + "\" \"" + currentExe + "\" > nul");
-            bat.AppendLine("del \"" + tempExePath + "\" > nul 2>&1");
-        }
-        bat.AppendLine("start \"\" \"" + currentExe + "\"");
-        bat.AppendLine("del \"%~f0\" > nul 2>&1");
-
-        File.WriteAllText(cmdPath, bat.ToString(), Encoding.Default);
+        // Pass all paths via environment variables (no string interpolation into shell/batch syntax),
+        // safely supporting Unicode paths and metacharacters (&, ^, %, !, spaces, quotes).
+        string psCommand = isInstaller
+            ? "Start-Sleep -Seconds 1; " +
+              "$p = Start-Process -FilePath $env:TOTP_UPD_TEMP -ArgumentList @('/SILENT','/NORESTART') -Wait -PassThru; " +
+              "Remove-Item -LiteralPath $env:TOTP_UPD_DIR -Recurse -Force -ErrorAction SilentlyContinue; " +
+              "if (Test-Path -LiteralPath $env:TOTP_UPD_CUR) { Start-Process -FilePath $env:TOTP_UPD_CUR }"
+            : "Start-Sleep -Seconds 1; " +
+              "Copy-Item -LiteralPath $env:TOTP_UPD_TEMP -Destination $env:TOTP_UPD_CUR -Force; " +
+              "Remove-Item -LiteralPath $env:TOTP_UPD_DIR -Recurse -Force -ErrorAction SilentlyContinue; " +
+              "Start-Process -FilePath $env:TOTP_UPD_CUR";
 
         ProcessStartInfo psi = new ProcessStartInfo();
-        psi.FileName = "cmd.exe";
-        psi.Arguments = "/c \"" + cmdPath + "\"";
+        psi.FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+        psi.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"" + psCommand + "\"";
         psi.CreateNoWindow = true;
         psi.WindowStyle = ProcessWindowStyle.Hidden;
-        psi.UseShellExecute = true;
+        psi.UseShellExecute = false;
+        psi.EnvironmentVariables["TOTP_UPD_TEMP"] = tempExePath;
+        psi.EnvironmentVariables["TOTP_UPD_CUR"] = currentExe;
+        psi.EnvironmentVariables["TOTP_UPD_DIR"] = tempDir ?? "";
         Process.Start(psi);
 
         if (exitApp != null) exitApp();
@@ -5598,8 +5898,11 @@ class UpdateForm : Form
         lblStatus.Text = "Downloading " + info.FileName + "...";
         lblStatus.ForeColor = pal.Muted;
 
-        tempFile = Path.Combine(Path.GetTempPath(), "TOTPCodesTrayUpdate-" + info.RemoteVersion + ".exe");
+        string tempDir = Path.Combine(Path.GetTempPath(), "totp-codes-tray-update-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        tempFile = Path.Combine(tempDir, info.IsInstaller ? "update-setup.exe" : "update.exe");
         string targetPath = tempFile;
+        string targetDir = tempDir;
 
         System.Threading.ThreadPool.QueueUserWorkItem(delegate
         {
@@ -5645,7 +5948,7 @@ class UpdateForm : Form
                     downloading = false;
                     if (err is OperationCanceledException || cancelRequested)
                     {
-                        try { if (File.Exists(targetPath)) File.Delete(targetPath); } catch (IOException) { }
+                        try { if (Directory.Exists(targetDir)) Directory.Delete(targetDir, true); } catch (IOException) { }
                         progress.Visible = false;
                         btnInstall.Enabled = true;
                         btnClose.Text = "Later";
@@ -5655,6 +5958,7 @@ class UpdateForm : Form
                     }
                     if (err != null)
                     {
+                        try { if (Directory.Exists(targetDir)) Directory.Delete(targetDir, true); } catch (IOException) { }
                         progress.Visible = false;
                         btnInstall.Enabled = true;
                         btnClose.Text = "Later";
@@ -5673,6 +5977,8 @@ class UpdateForm : Form
                     }
                     catch (Exception ex)
                     {
+                        try { if (Directory.Exists(targetDir)) Directory.Delete(targetDir, true); } catch (IOException) { }
+                        progress.Visible = false;
                         btnInstall.Enabled = true;
                         btnClose.Text = "Later";
                         lblStatus.Text = "Could not launch installer: " + ex.Message;
@@ -5758,7 +6064,11 @@ class TrayApp : ApplicationContext
             }, null, System.Threading.Timeout.Infinite, false);
 
         string tipHint = hotKey.Current.IsValid ? (" or press " + hotKey.Current.ToString()) : "";
-        if (imported > 0)
+        if (Store.LoadError != null)
+            tray.ShowBalloonTip(5000, "TOTP Codes Tray", "Could not read accounts.dat (" + Store.LoadError + "). Saving is paused to protect existing data.", ToolTipIcon.Warning);
+        else if (Store.UnreadableLines.Count > 0)
+            tray.ShowBalloonTip(5000, "TOTP Codes Tray", Store.UnreadableLines.Count + " saved entry(ies) could not be decrypted and will be preserved untouched.", ToolTipIcon.Warning);
+        else if (imported > 0)
             tray.ShowBalloonTip(3000, "TOTP Codes Tray", "Imported " + imported + " account(s). Click the icon" + tipHint + ".", ToolTipIcon.Info);
         else if (firstRun)
             tray.ShowBalloonTip(3000, "TOTP Codes Tray", "Running. Click the icon" + tipHint + " to see your codes.", ToolTipIcon.Info);
@@ -6031,7 +6341,9 @@ class TrayApp : ApplicationContext
         bool light = Art.TaskbarIsLight();
         if (light == lightTaskbar) return;
         lightTaskbar = light;
+        Icon oldIcon = tray.Icon;
         tray.Icon = Art.TrayIcon(light);
+        if (oldIcon != null) oldIcon.Dispose();
     }
 
     // Left-click toggles the popup. Ignore the click that just closed it by taking focus away.
@@ -6039,7 +6351,7 @@ class TrayApp : ApplicationContext
     {
         if (e.Button != MouseButtons.Left) return;
         if (popup.Visible) popup.HidePopup(false);
-        else if (Environment.TickCount - popup.LastHideTick > 300) popup.ShowPopup();
+        else if ((DateTime.UtcNow - popup.LastHideUtc).TotalMilliseconds > 300.0) popup.ShowPopup();
     }
 }
 

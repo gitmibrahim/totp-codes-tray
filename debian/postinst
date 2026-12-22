@@ -47,13 +47,31 @@ for name in os.listdir("/proc"):
         if not args or any(a in SKIP_FLAGS for a in args):
             continue
         matched = False
-        for a in args[:3]:
-            if a in (TARGET_SCRIPT, TARGET_BIN):
-                matched = True
+        first_base = os.path.basename(args[0])
+        if args[0] == TARGET_BIN or args[0] == TARGET_SCRIPT:
+            matched = True
+        elif first_base.startswith("python"):
+            # Skip interpreter flags to find the executed script path.
+            script_arg = None
+            idx = 1
+            while idx < len(args):
+                a = args[idx]
+                if a == "--":
+                    if idx + 1 < len(args):
+                        script_arg = args[idx + 1]
+                    break
+                if a in ("-c", "-m"):
+                    break
+                if a.startswith("-"):
+                    idx += 1
+                    continue
+                script_arg = a
                 break
-            if a.startswith("/") and os.path.realpath(a) == TARGET_SCRIPT:
+            if script_arg and (
+                script_arg in (TARGET_SCRIPT, TARGET_BIN)
+                or (script_arg.startswith("/") and os.path.realpath(script_arg) == TARGET_SCRIPT)
+            ):
                 matched = True
-                break
         if not matched:
             continue
         uid = os.stat(pdir).st_uid

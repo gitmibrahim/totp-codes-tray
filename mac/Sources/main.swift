@@ -159,7 +159,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildStatusItem()
         updateMenuStates()
 
-        if openOnStart {
+        if Store.locked || Store.loadError != nil {
+            let msg = Store.loadError ?? "Store is locked; saving is paused to protect existing accounts."
+            DispatchQueue.main.async { [weak self] in
+                self?.popup.showStatusMessage(msg, isError: true, anchorButton: self?.statusItem.button)
+            }
+        } else if !Store.unreadableLines.isEmpty {
+            let n = Store.unreadableLines.count
+            DispatchQueue.main.async { [weak self] in
+                self?.popup.showStatusMessage("\(n) entry(ies) unreadable; preserved on disk.", isError: true, anchorButton: self?.statusItem.button)
+            }
+        } else if openOnStart {
             DispatchQueue.main.async { [weak self] in
                 self?.popup.show(anchorButton: self?.statusItem.button)
             }

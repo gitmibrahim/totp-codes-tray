@@ -18,9 +18,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -294,6 +292,8 @@ jobs:
     needs: [verify, build-windows, build-linux, build-macos]
     if: needs.verify.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         env:
@@ -361,6 +361,10 @@ jobs:
     needs: [verify, build-linux, release]
     if: always() && needs.verify.result == 'success' && needs.build-linux.result == 'success' && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -429,9 +433,17 @@ jobs:
               release dists/stable > dists/stable/Release
           )
 
-          GPG_PASS_ARGS=()
+          GPG_PASS_ARGS=(--pinentry-mode loopback)
+          PASS_FILE=""
+          cleanup_pass() {
+            if [ -n "$PASS_FILE" ]; then rm -f "$PASS_FILE"; fi
+          }
+          trap cleanup_pass EXIT
           if [ -n "${APT_GPG_PASSPHRASE:-}" ]; then
-            GPG_PASS_ARGS=(--pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE")
+            PASS_FILE="$RUNNER_TEMP/apt-gpg-passphrase"
+            printf '%s' "$APT_GPG_PASSPHRASE" > "$PASS_FILE"
+            chmod 600 "$PASS_FILE"
+            GPG_PASS_ARGS+=(--passphrase-file "$PASS_FILE")
           fi
 
           gpg --batch --yes --armor "${GPG_PASS_ARGS[@]}" -u "$KEY_ID" \
@@ -563,7 +575,12 @@ jobs:
           REPO_DIR="$(pwd)"
           echo "Upstream version: $APP_VERSION"
 
-          for SERIES in $PPA_SERIES; do
+          read -r -a SERIES_LIST <<< "$PPA_SERIES"
+          for SERIES in "${SERIES_LIST[@]}"; do
+            if ! [[ "$SERIES" =~ ^[a-z]+$ ]]; then
+              echo "::error::Invalid Ubuntu series name: '$SERIES' (expected lowercase letters only)."
+              exit 1
+            fi
             SRC_VER="${APP_VERSION}-1~${SERIES}1"
             echo "=== Series: ${SERIES} (${SRC_VER}) ==="
 
