@@ -319,6 +319,22 @@ final class CodeListView: NSView {
         needsDisplay = true
     }
 
+    static let copyFlashDuration: TimeInterval = 0.40
+
+    func hasActiveCopyFlash() -> Bool {
+        let now = Date().timeIntervalSince1970
+        return accountsProvider().contains { now < $0.copiedUntil }
+    }
+
+    private static func copyFlashAmount(remaining: TimeInterval) -> CGFloat {
+        guard remaining > 0 else { return 0 }
+        let t = max(0.0, min(1.0, 1.0 - remaining / copyFlashDuration))
+        if t < 0.25 { return 0.28 }
+        if t < 0.42 { return 0.07 }
+        if t < 0.72 { return 0.24 }
+        return CGFloat(0.24 * (1.0 - (t - 0.72) / 0.28))
+    }
+
     private static func groupCode(_ code: String) -> String {
         guard code.count == 6 else { return code }
         let mid = code.index(code.startIndex, offsetBy: 3)
@@ -374,7 +390,12 @@ final class CodeListView: NSView {
             let y = CGFloat(i) * Self.rowH - scrollOffset
             if y + Self.rowH <= 0 || y >= bounds.height { continue }
 
-            let rowBg = (i == selected) ? pal.sel : (i % 2 == 0 ? pal.bg : pal.rowAlt)
+            let remainingCopy = acc.copiedUntil - now
+            let isCopied = remainingCopy > 0
+            var rowBg = (i == selected) ? pal.sel : (i % 2 == 0 ? pal.bg : pal.rowAlt)
+            if isCopied, let blended = rowBg.blended(withFraction: Self.copyFlashAmount(remaining: remainingCopy), of: pal.green) {
+                rowBg = blended
+            }
             rowBg.setFill()
             NSRect(x: 0, y: y, width: bounds.width, height: Self.rowH).fill()
 
@@ -386,7 +407,7 @@ final class CodeListView: NSView {
             let codeStr = acc.secret == nil ? "invalid key" : Self.groupCode(acc.code)
             (codeStr as NSString).draw(at: NSPoint(x: 14, y: y + 26), withAttributes: codeAttrs)
 
-            if now < acc.copiedUntil {
+            if isCopied {
                 let s = "Copied" as NSString
                 let sz = s.size(withAttributes: copiedAttrs)
                 s.draw(at: NSPoint(x: bounds.width - 14 - sz.width, y: y + 32), withAttributes: copiedAttrs)
@@ -623,6 +644,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private let onUpdate: () -> Void
 
     private var timer: Timer?
+    private var copyCloseTimer: Timer?
     private var clickMonitor: Any?
     private(set) var lastHideTime: TimeInterval = 0
     private var hasUpdate = false
@@ -671,7 +693,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         super.init()
 
         copyClosure = { [weak self] acc in
-            _ = self?.copyAccount(acc)
+            self?.copyAndClose(acc)
         }
         listView.onUserClick = { [weak self] in
             self?.resetTypeAhead()
@@ -849,12 +871,33 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         }
     }
 
+    private func cancelCopyClose() {
+        copyCloseTimer?.invalidate()
+        copyCloseTimer = nil
+    }
+
     private func copyAccount(_ acc: Account) -> Bool {
         guard !acc.code.isEmpty else { return false }
         Clipboard.copyText(acc.code)
-        acc.copiedUntil = Date().timeIntervalSince1970 + 1.3
+        let until = Date().timeIntervalSince1970 + CodeListView.copyFlashDuration
+        for a in accountsProvider() {
+            a.copiedUntil = 0
+        }
+        acc.copiedUntil = until
         listView.needsDisplay = true
         return true
+    }
+
+    private func copyAndClose(_ acc: Account) {
+        guard copyAccount(acc) else { return }
+        cancelCopyClose()
+        copyCloseTimer = Timer.scheduledTimer(withTimeInterval: CodeListView.copyFlashDuration, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.copyCloseTimer = nil
+            if self.panel.isVisible {
+                self.hide(restoreFocus: true)
+            }
+        }
     }
 
     func show(anchorButton: NSStatusBarButton?) {
@@ -891,6 +934,10 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     }
 
     func hide(restoreFocus: Bool = false) {
+        cancelCopyClose()
+        for a in accountsProvider() {
+            a.copiedUntil = 0
+        }
         resetTypeAhead()
         timer?.invalidate()
         timer = nil
@@ -943,6 +990,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         updateCodes()
         if !accountsProvider().isEmpty {
             countdownView.tick()
+            if listView.hasActiveCopyFlash() {
+                listView.needsDisplay = true
+            }
         }
     }
 
@@ -1220,8 +1270,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             if inList {
                 resetTypeAhead()
                 if listView.selected >= 0 && listView.selected < n {
-                    _ = copyAccount(accs[listView.selected])
-                    hide(restoreFocus: true)
+                    copyAndClose(accs[listView.selected])
                     return true
                 }
             }

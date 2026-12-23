@@ -2137,6 +2137,7 @@ class CodeList : Panel
 {
     public const int RowW = 278;
     public const int RowH = 62;
+    public const double CopyFlashDurationSec = 0.40;
     static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     static readonly TextFormatFlags LeftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -2237,6 +2238,38 @@ class CodeList : Panel
         Cursor = (i >= 0 && i < Items.Count) ? Cursors.Hand : Cursors.Default;
     }
 
+    public bool HasActiveCopyFlash()
+    {
+        DateTime utc = DateTime.UtcNow;
+        for (int i = 0; i < Items.Count; i++)
+        {
+            if (utc < Items[i].CopiedUntil) return true;
+        }
+        return false;
+    }
+
+    static Color Blend(Color baseColor, Color accent, double amount)
+    {
+        if (amount <= 0.0) return baseColor;
+        if (amount >= 1.0) return accent;
+        int r = (int)Math.Round(baseColor.R + (accent.R - baseColor.R) * amount);
+        int g = (int)Math.Round(baseColor.G + (accent.G - baseColor.G) * amount);
+        int b = (int)Math.Round(baseColor.B + (accent.B - baseColor.B) * amount);
+        return Color.FromArgb(r, g, b);
+    }
+
+    public static double CopyFlashAmount(double remainingSec)
+    {
+        if (remainingSec <= 0.0) return 0.0;
+        double t = 1.0 - (remainingSec / CopyFlashDurationSec);
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        if (t < 0.25) return 0.28;
+        if (t < 0.42) return 0.07;
+        if (t < 0.72) return 0.24;
+        return 0.24 * (1.0 - (t - 0.72) / 0.28);
+    }
+
     static string Group(string code)
     {
         return code.Length == 6 ? code.Substring(0, 3) + " " + code.Substring(3) : code;
@@ -2261,7 +2294,11 @@ class CodeList : Panel
             Account a = Items[i];
             int y = i * RowH - scrollOffset;
             if (y + RowH <= 0 || y >= Height) continue;
+            double remainingCopy = (a.CopiedUntil - utc).TotalSeconds;
+            bool isCopied = remainingCopy > 0.0;
             Color bg = (i == Selected) ? Pal.Sel : ((i % 2 == 0) ? Pal.Bg : Pal.RowAlt);
+            if (isCopied)
+                bg = Blend(bg, Pal.Green, CopyFlashAmount(remainingCopy));
             using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, 0, y, RowW, RowH);
 
             TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(16, y + 6, RowW - 30, 22), Pal.Name,
@@ -2269,7 +2306,7 @@ class CodeList : Panel
             TextRenderer.DrawText(g, a.Hmac == null ? "invalid key" : Group(a.Code), Fonts.Code,
                 new Rectangle(14, y + 25, 190, 32), Pal.Text, LeftFlags);
 
-            if (utc < a.CopiedUntil)
+            if (isCopied)
             {
                 TextRenderer.DrawText(g, "Copied", Fonts.Secs, new Rectangle(RowW - 92, y + 29, 80, 24), Pal.Green,
                     TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
@@ -2894,6 +2931,7 @@ class PopupForm : Form
     readonly Button btnUpdate = new Button();
     readonly ToolTip tip = new ToolTip();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer copyCloseTimer = new System.Windows.Forms.Timer();
     readonly Win32.LowLevelMouseProc mouseProc;
     IntPtr mouseHook = IntPtr.Zero;
     const double TypeAheadTimeoutMs = 1000.0;
@@ -2969,7 +3007,7 @@ class PopupForm : Form
         tip.SetToolTip(btnExport, "Export accounts...");
 
         list.Items = accounts;
-        list.RowActivated += delegate(Account a) { CopyAccount(a); };
+        list.RowActivated += delegate(Account a) { CopyAndClose(a); };
         list.KeyCharTyped += HandleTypeAheadChar;
         list.UserClicked += ResetTypeAhead;
         list.TabIndex = 1;
@@ -3021,6 +3059,14 @@ class PopupForm : Form
         {
             UpdateCodes();
             footer.TickAnimation();
+            if (list.HasActiveCopyFlash()) list.Invalidate();
+        };
+
+        copyCloseTimer.Interval = (int)Math.Round(CodeList.CopyFlashDurationSec * 1000.0);
+        copyCloseTimer.Tick += delegate
+        {
+            copyCloseTimer.Stop();
+            if (Visible) HidePopup(true);
         };
 
         Deactivate += delegate { if (Visible) HidePopup(false); };
@@ -3265,9 +3311,19 @@ class PopupForm : Form
     {
         if (a == null || string.IsNullOrEmpty(a.Code)) return false;
         SafeClipboard.SetSensitive(a.Code, 30);
-        a.CopiedUntil = DateTime.UtcNow.AddSeconds(1.3);
+        DateTime until = DateTime.UtcNow.AddSeconds(CodeList.CopyFlashDurationSec);
+        for (int i = 0; i < accounts.Count; i++)
+            accounts[i].CopiedUntil = DateTime.MinValue;
+        a.CopiedUntil = until;
         list.Invalidate();
         return true;
+    }
+
+    void CopyAndClose(Account a)
+    {
+        if (!CopyAccount(a)) return;
+        copyCloseTimer.Stop();
+        copyCloseTimer.Start();
     }
 
     void AddAccount()
@@ -3429,6 +3485,9 @@ class PopupForm : Form
 
     public void HidePopup(bool restoreFocus)
     {
+        copyCloseTimer.Stop();
+        for (int i = 0; i < accounts.Count; i++)
+            accounts[i].CopiedUntil = DateTime.MinValue;
         ResetTypeAhead();
         StopMouseHook();
         timer.Stop();
@@ -3442,7 +3501,12 @@ class PopupForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) StopMouseHook();
+        if (disposing)
+        {
+            copyCloseTimer.Dispose();
+            timer.Dispose();
+            StopMouseHook();
+        }
         base.Dispose(disposing);
     }
 
@@ -3585,10 +3649,7 @@ class PopupForm : Form
             {
                 ResetTypeAhead();
                 if (list.Selected >= 0 && list.Selected < accounts.Count)
-                {
-                    CopyAccount(accounts[list.Selected]);
-                    HidePopup(true);
-                }
+                    CopyAndClose(accounts[list.Selected]);
                 return true;
             }
         }

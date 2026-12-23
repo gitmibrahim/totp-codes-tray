@@ -539,6 +539,41 @@ class CodeListArea(Gtk.DrawingArea):
     def _group(code: str) -> str:
         return f"{code[:3]} {code[3:]}" if len(code) == 6 else code
 
+    COPY_FLASH_DURATION = 0.40
+
+    def has_active_copy_flash(self) -> bool:
+        now = time.time()
+        return any(now < acc.copied_until for acc in self.accounts)
+
+    @staticmethod
+    def _blend(
+        base: Tuple[float, float, float],
+        accent: Tuple[float, float, float],
+        amount: float,
+    ) -> Tuple[float, float, float]:
+        if amount <= 0.0:
+            return base
+        if amount >= 1.0:
+            return accent
+        return (
+            base[0] + (accent[0] - base[0]) * amount,
+            base[1] + (accent[1] - base[1]) * amount,
+            base[2] + (accent[2] - base[2]) * amount,
+        )
+
+    @classmethod
+    def _copy_flash_amount(cls, remaining: float) -> float:
+        if remaining <= 0.0:
+            return 0.0
+        t = max(0.0, min(1.0, 1.0 - remaining / cls.COPY_FLASH_DURATION))
+        if t < 0.25:
+            return 0.28
+        if t < 0.42:
+            return 0.07
+        if t < 0.72:
+            return 0.24
+        return 0.24 * (1.0 - (t - 0.72) / 0.28)
+
     def _on_draw(self, _widget, cr: cairo.Context) -> bool:
         w = self.get_allocated_width()
         h = self.get_allocated_height()
@@ -569,7 +604,11 @@ class CodeListArea(Gtk.DrawingArea):
             if y + self.ROW_H <= 0 or y >= h:
                 continue
 
+            remaining_copy = acc.copied_until - now
+            is_copied = remaining_copy > 0.0
             bg = pal.sel if i == self.selected else (pal.bg if i % 2 == 0 else pal.row_alt)
+            if is_copied:
+                bg = self._blend(bg, pal.green, self._copy_flash_amount(remaining_copy))
             cr.set_source_rgb(*bg)
             cr.rectangle(0, y, w, self.ROW_H)
             cr.fill()
@@ -595,7 +634,7 @@ class CodeListArea(Gtk.DrawingArea):
             cr.show_text(code_text)
 
             # Transient green "Copied" badge
-            if now < acc.copied_until:
+            if is_copied:
                 cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
                 cr.set_font_size(14.0)
                 cr.set_source_rgb(*pal.green)
@@ -911,6 +950,7 @@ class PopupWindow(Gtk.Window):
         self.last_hide_time = 0.0
         self._prev_x11_window = 0
         self._timer_id = 0
+        self._copy_close_timer_id = 0
         self._focus_out_timer_id = 0
         self._has_update = False
         self._type_ahead = ""
@@ -975,7 +1015,7 @@ class PopupWindow(Gtk.Window):
 
         outer.pack_start(self.header, False, False, 0)
 
-        self.code_list = CodeListArea(accounts, self._copy_account, self._reset_type_ahead)
+        self.code_list = CodeListArea(accounts, self._copy_and_close, self._reset_type_ahead)
         outer.pack_start(self.code_list, True, True, 0)
 
         self.footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1104,13 +1144,35 @@ class PopupWindow(Gtk.Window):
         if changed:
             self.code_list.queue_draw()
 
+    def _cancel_copy_close(self) -> None:
+        if self._copy_close_timer_id != 0:
+            GLib.source_remove(self._copy_close_timer_id)
+            self._copy_close_timer_id = 0
+
     def _copy_account(self, acc: Account) -> bool:
         if not acc or not acc.code:
             return False
         copy_text_to_clipboard(acc.code, clear_after_seconds=30)
-        acc.copied_until = time.time() + 1.3
+        until = time.time() + CodeListArea.COPY_FLASH_DURATION
+        for a in self.accounts:
+            a.copied_until = 0.0
+        acc.copied_until = until
         self.code_list.queue_draw()
         return True
+
+    def _copy_and_close(self, acc: Account) -> None:
+        if not self._copy_account(acc):
+            return
+        self._cancel_copy_close()
+        delay_ms = int(round(CodeListArea.COPY_FLASH_DURATION * 1000))
+
+        def close_later() -> bool:
+            self._copy_close_timer_id = 0
+            if self.get_visible():
+                self.hide_popup(True)
+            return False
+
+        self._copy_close_timer_id = GLib.timeout_add(delay_ms, close_later)
 
     def _add_account(self) -> None:
         name = self.tb_name.get_text().strip()
@@ -1165,6 +1227,8 @@ class PopupWindow(Gtk.Window):
         self._update_codes()
         if self.accounts:
             self.countdown.tick()
+            if self.code_list.has_active_copy_flash():
+                self.code_list.queue_draw()
         return True
 
     def show_popup(self) -> None:
@@ -1190,6 +1254,9 @@ class PopupWindow(Gtk.Window):
             self._timer_id = GLib.timeout_add(45, self._on_tick)
 
     def hide_popup(self, restore_focus: bool = False) -> None:
+        self._cancel_copy_close()
+        for a in self.accounts:
+            a.copied_until = 0.0
         self._reset_type_ahead()
         if self._timer_id != 0:
             GLib.source_remove(self._timer_id)
@@ -1335,8 +1402,7 @@ class PopupWindow(Gtk.Window):
             if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
                 self._reset_type_ahead()
                 if 0 <= self.code_list.selected < n:
-                    self._copy_account(self.accounts[self.code_list.selected])
-                    self.hide_popup(True)
+                    self._copy_and_close(self.accounts[self.code_list.selected])
                 return True
             disallowed_mods = (
                 Gdk.ModifierType.CONTROL_MASK
