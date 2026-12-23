@@ -9,6 +9,14 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-23
+
+### Fixed
+- remove focus outline border around account list
+
+### Changed
+- use macos-15-intel runner to avoid arm64 capacity timeouts
+
 ## [1.3.2] - 2026-12-22
 
 ### Fixed

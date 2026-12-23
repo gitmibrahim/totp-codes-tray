@@ -1,8 +1,16 @@
+totp-codes-tray (1.3.3-1~noble1) noble; urgency=medium
+
+  * remove focus outline border around account list
+  * use macos-15-intel runner to avoid arm64 capacity timeouts
+
+ -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Wed, 23 Dec 2026 08:56:17 +0000
+
 totp-codes-tray (1.3.2-1~noble1) noble; urgency=medium
 
   * harden security, prevent data loss, and enable full Tab navigation
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Tue, 22 Dec 2026 17:51:35 +0000
+
 
 totp-codes-tray (1.3.1-1~noble1) noble; urgency=medium
 
@@ -10,6 +18,7 @@ totp-codes-tray (1.3.1-1~noble1) noble; urgency=medium
   * use macos-15, parallel universal Swift builds, module cache, and ULFO DMG
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 15:53:14 +0000
+
 
 
 totp-codes-tray (1.3.0-1~noble1) noble; urgency=medium
@@ -20,12 +29,14 @@ totp-codes-tray (1.3.0-1~noble1) noble; urgency=medium
 
 
 
+
 totp-codes-tray (1.2.1-1~noble1) noble; urgency=medium
 
   * macOS: Prevent FlippedView.draw(_:) from filling outside its bounds (fixes header bar, border, and TOTP codes being painted over by the footer background on macOS 14+ where NSView.clipsToBounds defaults to false). Enable clipsToBounds on macOS 14+ for FlippedView, CodeListView, and CountdownStripView, and refresh popup views on relayout.
   * All: Allow spaces in manually added account names (^[A-Za-z0-9 ._-]+$).
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 13:39:36 +0000
+
 
 
 
@@ -41,11 +52,13 @@ totp-codes-tray (1.2.0-1~noble1) noble; urgency=medium
 
 
 
+
 totp-codes-tray (1.1.1-1~noble1) noble; urgency=medium
 
   * Windows: Use logical Cursor.Position instead of raw WH_MOUSE_LL physical coordinates in the outside-click mouse hook so clicks on popup buttons (including quick QR scan) aren't dismissed early on DPI-scaled displays (e.g. 125%/150%).
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 09:45:16 +0000
+
 
 
 
@@ -67,11 +80,13 @@ totp-codes-tray (1.1.0-1~noble1) noble; urgency=medium
 
 
 
+
 totp-codes-tray (1.0.15-1~noble1) noble; urgency=medium
 
   * Move available update button to blue top header bar
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Mon, 21 Dec 2026 08:51:08 +0000
+
 
 
 
@@ -86,6 +101,7 @@ totp-codes-tray (1.0.14-1~noble1) noble; urgency=medium
   * Windows: Scan recent GitHub releases when /releases/latest lacks a .exe asset (e.g. Linux-only releases), skipping drafts and prereleases, so updates are no longer missed.
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 21:39:52 +0000
+
 
 
 
@@ -110,6 +126,7 @@ totp-codes-tray (1.0.13-1~noble1) noble; urgency=medium
 
 
 
+
 totp-codes-tray (1.0.12-1~noble1) noble; urgency=medium
 
   * Auto-register global shortcut via GNOME gsettings and XDG Desktop Portal.
@@ -117,6 +134,7 @@ totp-codes-tray (1.0.12-1~noble1) noble; urgency=medium
   * Open popup on cold start when invoked with --show or --toggle.
 
  -- Muhammed Ibrahim <muhammed.ibrahim.me@gmail.com>  Sun, 20 Dec 2026 17:06:00 +0200
+
 
 
 
