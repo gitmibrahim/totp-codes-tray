@@ -9,6 +9,11 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-23
+
+### Added
+- copy, flash Copied feedback for 400ms, and close on click or Enter
+
 ## [1.3.3] - 2026-12-23
 
 ### Fixed
