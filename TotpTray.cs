@@ -2282,12 +2282,6 @@ class CodeList : Panel
             }
         }
 
-        if (Focused)
-        {
-            using (Pen focusPen = new Pen(Pal.Blue, 2f))
-                g.DrawRectangle(focusPen, 1, 1, Width - 2, Height - 2);
-        }
-
         int totalH = Items.Count * RowH;
         if (totalH > Height && Height > 0)
         {
@@ -2978,8 +2972,6 @@ class PopupForm : Form
         list.RowActivated += delegate(Account a) { CopyAccount(a); };
         list.KeyCharTyped += HandleTypeAheadChar;
         list.UserClicked += ResetTypeAhead;
-        list.GotFocus += delegate { list.Invalidate(); };
-        list.LostFocus += delegate { list.Invalidate(); };
         list.TabIndex = 1;
         Controls.Add(list);
 

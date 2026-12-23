@@ -221,9 +221,6 @@ final class CodeListView: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
-    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
-
     init(accountsProvider: @escaping () -> [Account], onActivate: @escaping (Account) -> Void) {
         self.accountsProvider = accountsProvider
         self.onActivate = onActivate
@@ -408,13 +405,6 @@ final class CodeListView: NSView {
             let thumbY = maxOff > 0 ? scrollOffset * (bounds.height - thumbH) / maxOff : 0
             pal.border.setFill()
             NSRect(x: bounds.width - 3, y: thumbY, width: 3, height: thumbH).fill()
-        }
-
-        if window?.firstResponder === self {
-            pal.blue.setStroke()
-            let border = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
-            border.lineWidth = 2
-            border.stroke()
         }
     }
 }

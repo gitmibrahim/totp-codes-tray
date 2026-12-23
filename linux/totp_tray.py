@@ -618,12 +618,6 @@ class CodeListArea(Gtk.DrawingArea):
             cr.set_source_rgb(*pal.border)
             cr.rectangle(w - 3, thumb_y, 3, thumb_h)
             cr.fill()
-
-        if self.has_focus():
-            cr.set_source_rgb(*pal.blue)
-            cr.set_line_width(2.0)
-            cr.rectangle(1.0, 1.0, max(0.0, w - 2.0), max(0.0, h - 2.0))
-            cr.stroke()
         return True
 
 
