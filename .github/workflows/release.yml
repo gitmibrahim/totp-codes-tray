@@ -222,8 +222,8 @@ jobs:
 
   build-macos:
     needs: verify
-    # macos-15 avoids macos-latest (macos-26) queue contention (~10m wait per run)
-    runs-on: macos-15
+    # macos-15-intel avoids arm64 queue/capacity timeouts while still building universal (arm64 + x86_64)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         env:
