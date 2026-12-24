@@ -1125,6 +1125,11 @@ class StatusNotifierTray:
         except Exception:
             pass
 
+    def set_icon(self, icon_name: str, icon_rgba: bytes) -> None:
+        self._icon_name = icon_name
+        self._icon_argb = _rgba_to_argb_bytes(icon_rgba)
+        self._emit_sni("NewIcon", None)
+
     def set_tooltip(self, text: str) -> None:
         self._tooltip = text
         self._emit_sni("NewToolTip", None)

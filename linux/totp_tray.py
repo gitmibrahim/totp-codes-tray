@@ -33,7 +33,7 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from art import render_badge_rgba, render_tray_rgba, write_icons, write_png
+from art import render_badge_rgba, render_tray_fade_rgba, render_tray_rgba, write_icons, write_png
 from qr_decoder import decode_pixbuf, decode_rgba, try_zbarimg_file
 from totp_core import (
     APP_ID,
@@ -361,6 +361,12 @@ def make_tray_pixbuf(light_panel: bool, size: int = 24) -> GdkPixbuf.Pixbuf:
     )
 
 
+def pixbuf_from_rgba(rgba: bytes, size: int = 24) -> GdkPixbuf.Pixbuf:
+    return GdkPixbuf.Pixbuf.new_from_bytes(
+        GLib.Bytes.new(rgba), GdkPixbuf.Colorspace.RGB, True, 8, size, size, size * 4
+    )
+
+
 _clip_clear_timer_id = 0
 _clip_last_secret: Optional[str] = None
 
@@ -539,41 +545,6 @@ class CodeListArea(Gtk.DrawingArea):
     def _group(code: str) -> str:
         return f"{code[:3]} {code[3:]}" if len(code) == 6 else code
 
-    COPY_FLASH_DURATION = 0.40
-
-    def has_active_copy_flash(self) -> bool:
-        now = time.time()
-        return any(now < acc.copied_until for acc in self.accounts)
-
-    @staticmethod
-    def _blend(
-        base: Tuple[float, float, float],
-        accent: Tuple[float, float, float],
-        amount: float,
-    ) -> Tuple[float, float, float]:
-        if amount <= 0.0:
-            return base
-        if amount >= 1.0:
-            return accent
-        return (
-            base[0] + (accent[0] - base[0]) * amount,
-            base[1] + (accent[1] - base[1]) * amount,
-            base[2] + (accent[2] - base[2]) * amount,
-        )
-
-    @classmethod
-    def _copy_flash_amount(cls, remaining: float) -> float:
-        if remaining <= 0.0:
-            return 0.0
-        t = max(0.0, min(1.0, 1.0 - remaining / cls.COPY_FLASH_DURATION))
-        if t < 0.25:
-            return 0.28
-        if t < 0.42:
-            return 0.07
-        if t < 0.72:
-            return 0.24
-        return 0.24 * (1.0 - (t - 0.72) / 0.28)
-
     def _on_draw(self, _widget, cr: cairo.Context) -> bool:
         w = self.get_allocated_width()
         h = self.get_allocated_height()
@@ -596,7 +567,6 @@ class CodeListArea(Gtk.DrawingArea):
                 cr.show_text(line)
             return True
 
-        now = time.time()
         self._clamp_scroll()
 
         for i, acc in enumerate(self.accounts):
@@ -604,11 +574,7 @@ class CodeListArea(Gtk.DrawingArea):
             if y + self.ROW_H <= 0 or y >= h:
                 continue
 
-            remaining_copy = acc.copied_until - now
-            is_copied = remaining_copy > 0.0
             bg = pal.sel if i == self.selected else (pal.bg if i % 2 == 0 else pal.row_alt)
-            if is_copied:
-                bg = self._blend(bg, pal.green, self._copy_flash_amount(remaining_copy))
             cr.set_source_rgb(*bg)
             cr.rectangle(0, y, w, self.ROW_H)
             cr.fill()
@@ -632,15 +598,6 @@ class CodeListArea(Gtk.DrawingArea):
             cr.set_source_rgb(*pal.text)
             cr.move_to(14, y + 48)
             cr.show_text(code_text)
-
-            # Transient green "Copied" badge
-            if is_copied:
-                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                cr.set_font_size(14.0)
-                cr.set_source_rgb(*pal.green)
-                ext = cr.text_extents("Copied")
-                cr.move_to(w - 14 - ext.width - ext.x_bearing, y + 46)
-                cr.show_text("Copied")
 
             if i < len(self.accounts) - 1:
                 cr.set_source_rgb(*pal.border)
@@ -939,6 +896,7 @@ class PopupWindow(Gtk.Window):
         on_export: Callable[[], None],
         on_camera_scan: Callable[[], None],
         on_update: Callable[[], None],
+        on_copied: Optional[Callable[[str], None]] = None,
     ):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.accounts = accounts
@@ -946,11 +904,11 @@ class PopupWindow(Gtk.Window):
         self.on_export = on_export
         self.on_camera_scan = on_camera_scan
         self.on_update = on_update
+        self.on_copied = on_copied
         self.pal = current_palette()
         self.last_hide_time = 0.0
         self._prev_x11_window = 0
         self._timer_id = 0
-        self._copy_close_timer_id = 0
         self._focus_out_timer_id = 0
         self._has_update = False
         self._type_ahead = ""
@@ -1144,35 +1102,19 @@ class PopupWindow(Gtk.Window):
         if changed:
             self.code_list.queue_draw()
 
-    def _cancel_copy_close(self) -> None:
-        if self._copy_close_timer_id != 0:
-            GLib.source_remove(self._copy_close_timer_id)
-            self._copy_close_timer_id = 0
-
     def _copy_account(self, acc: Account) -> bool:
         if not acc or not acc.code:
             return False
         copy_text_to_clipboard(acc.code, clear_after_seconds=30)
-        until = time.time() + CodeListArea.COPY_FLASH_DURATION
-        for a in self.accounts:
-            a.copied_until = 0.0
-        acc.copied_until = until
-        self.code_list.queue_draw()
         return True
 
     def _copy_and_close(self, acc: Account) -> None:
         if not self._copy_account(acc):
             return
-        self._cancel_copy_close()
-        delay_ms = int(round(CodeListArea.COPY_FLASH_DURATION * 1000))
-
-        def close_later() -> bool:
-            self._copy_close_timer_id = 0
-            if self.get_visible():
-                self.hide_popup(True)
-            return False
-
-        self._copy_close_timer_id = GLib.timeout_add(delay_ms, close_later)
+        name = acc.name
+        self.hide_popup(True)
+        if self.on_copied is not None:
+            self.on_copied(name)
 
     def _add_account(self) -> None:
         name = self.tb_name.get_text().strip()
@@ -1227,8 +1169,6 @@ class PopupWindow(Gtk.Window):
         self._update_codes()
         if self.accounts:
             self.countdown.tick()
-            if self.code_list.has_active_copy_flash():
-                self.code_list.queue_draw()
         return True
 
     def show_popup(self) -> None:
@@ -1254,9 +1194,6 @@ class PopupWindow(Gtk.Window):
             self._timer_id = GLib.timeout_add(45, self._on_tick)
 
     def hide_popup(self, restore_focus: bool = False) -> None:
-        self._cancel_copy_close()
-        for a in self.accounts:
-            a.copied_until = 0.0
         self._reset_type_ahead()
         if self._timer_id != 0:
             GLib.source_remove(self._timer_id)
@@ -2642,6 +2579,10 @@ class TrayApp:
         self._sni: Optional[StatusNotifierTray] = None
         self._indicator = None
         self._status_icon = None
+        self._copy_icon_timer_id = 0
+        self._copy_anim_start = 0.0
+        self._last_copy_step = -1
+        self._tray_icon_frames: List[Tuple[str, bytes, GdkPixbuf.Pixbuf]] = []
 
         self.popup = PopupWindow(
             self.accounts,
@@ -2650,6 +2591,7 @@ class TrayApp:
             on_camera_scan=self.open_quick_camera_scan,
             on_update=lambda: self.available_update
             and self.open_update_dialog(self.available_update),
+            on_copied=self._show_copied_feedback,
         )
 
         self.hotkey = HotKeyManager(lambda: GLib.idle_add(self._on_hotkey))
@@ -2679,13 +2621,91 @@ class TrayApp:
         # Check for updates 15s after startup, then every 12h
         GLib.timeout_add_seconds(15, self._periodic_update_check)
 
+    _COPY_ICON_DURATION = 2.0
+    _COPY_ICON_HOLD_FRAC = 0.32
+    _COPY_ICON_STEPS = 5
+
     def _ensure_tray_icon_file(self) -> Tuple[str, str, bytes]:
         os.makedirs(self._tray_icon_dir, exist_ok=True)
-        name = "totp-tray-dark-glyph" if self._light_panel else "totp-tray-light-glyph"
-        path = os.path.join(self._tray_icon_dir, name + ".png")
-        rgba = render_tray_rgba(24, light_panel=self._light_panel)
-        write_png(path, rgba, 24)
-        return self._tray_icon_dir, name, rgba
+        prefix = "totp-tray-dark" if self._light_panel else "totp-tray-light"
+        frames: List[Tuple[str, bytes, GdkPixbuf.Pixbuf]] = []
+        for step in range(self._COPY_ICON_STEPS + 1):
+            if step == 0:
+                name = f"{prefix}-glyph"
+                rgba = render_tray_rgba(24, light_panel=self._light_panel)
+            else:
+                name = f"{prefix}-clip-{step}"
+                rgba = render_tray_fade_rgba(
+                    24,
+                    light_panel=self._light_panel,
+                    clip_alpha=step / float(self._COPY_ICON_STEPS),
+                )
+            path = os.path.join(self._tray_icon_dir, name + ".png")
+            write_png(path, rgba, 24)
+            frames.append((name, rgba, pixbuf_from_rgba(rgba, 24)))
+        self._tray_icon_frames = frames
+        return self._tray_icon_dir, frames[0][0], frames[0][1]
+
+    def _apply_tray_icon_step(self, step: int) -> None:
+        if not self._tray_icon_frames:
+            return
+        idx = max(0, min(self._COPY_ICON_STEPS, step))
+        name, rgba, pixbuf = self._tray_icon_frames[idx]
+        if self._sni is not None:
+            self._sni.set_icon(name, rgba)
+        elif self._indicator is not None:
+            if hasattr(self._indicator, "set_icon_full"):
+                self._indicator.set_icon_full(
+                    os.path.join(self._tray_icon_dir, name + ".png"), APP_NAME
+                )
+            elif hasattr(self._indicator, "set_icon"):
+                self._indicator.set_icon(name)
+        elif self._status_icon is not None:
+            self._status_icon.set_from_pixbuf(pixbuf)
+
+    def _set_tray_tooltip(self, tip: str) -> None:
+        if self._sni is not None:
+            self._sni.set_tooltip(tip)
+        if self._status_icon is not None:
+            self._status_icon.set_tooltip_text(tip)
+
+    def _cancel_copy_icon_timer(self) -> None:
+        if self._copy_icon_timer_id != 0:
+            GLib.source_remove(self._copy_icon_timer_id)
+            self._copy_icon_timer_id = 0
+
+    def _show_copied_feedback(self, account_name: str) -> None:
+        if not self._tray_icon_frames:
+            return
+        self._cancel_copy_icon_timer()
+        self._copy_anim_start = time.monotonic()
+        self._last_copy_step = self._COPY_ICON_STEPS
+        self._apply_tray_icon_step(self._COPY_ICON_STEPS)
+        self._set_tray_tooltip(f"Copied {account_name}")
+        self._copy_icon_timer_id = GLib.timeout_add(60, self._tick_copy_icon)
+
+    def _tick_copy_icon(self) -> bool:
+        t = (time.monotonic() - self._copy_anim_start) / self._COPY_ICON_DURATION
+        if t >= 1.0:
+            self._copy_icon_timer_id = 0
+            self._last_copy_step = -1
+            self._apply_tray_icon_step(0)
+            self._update_shortcut_labels()
+            return False
+        if t <= self._COPY_ICON_HOLD_FRAC:
+            clip_alpha = 1.0
+        else:
+            p = max(
+                0.0,
+                min(1.0, (t - self._COPY_ICON_HOLD_FRAC) / (1.0 - self._COPY_ICON_HOLD_FRAC)),
+            )
+            smooth = p * p * (3.0 - 2.0 * p)
+            clip_alpha = 1.0 - smooth
+        step = max(0, min(self._COPY_ICON_STEPS, int(round(clip_alpha * self._COPY_ICON_STEPS))))
+        if step != self._last_copy_step:
+            self._last_copy_step = step
+            self._apply_tray_icon_step(step)
+        return True
 
     def _build_sni_menu_items(self) -> List[TrayMenuItem]:
         return [
@@ -3058,6 +3078,7 @@ class TrayApp:
         self._active_update = None
 
     def exit_app(self) -> None:
+        self._cancel_copy_icon_timer()
         if self._sni is not None:
             self._sni.dispose()
             self._sni = None

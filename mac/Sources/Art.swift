@@ -199,8 +199,113 @@ enum Art {
         )
     }
 
-    /// Creates a crisp Retina-ready monochrome template NSImage for the macOS menu bar.
-    static func menuBarTemplateImage() -> NSImage {
+    private static func drawClipboard(
+        _ buf: inout [UInt8],
+        imgSize: Int,
+        ax: Int,
+        ay: Int,
+        aw: Int,
+        ah: Int,
+        color: (UInt8, UInt8, UInt8, UInt8)
+    ) {
+        let s = min(aw, ah)
+        guard s >= 8 else { return }
+        let ox = ax + (aw - s) / 2
+        let oy = ay + (ah - s) / 2
+
+        let stroke = max(1, Int((Double(s) / 13.5).rounded()))
+        var bw = max(8, Int((Double(s) * 0.75).rounded()))
+        if (s - bw) % 2 == 1 { bw -= 1 }
+        let bx = ox + (s - bw) / 2
+        let by = oy + max(stroke + 1, Int((Double(s) * 0.17).rounded()))
+        let bh = s - (by - oy) - (s <= 18 ? 0 : max(0, Int((Double(s) * 0.03).rounded())))
+
+        var clipW = max(4, Int((Double(bw) * 0.50).rounded()))
+        if (bw - clipW) % 2 == 1 { clipW += 1 }
+        let clipX = bx + (bw - clipW) / 2
+        let clipH = max(3, Int((Double(s) * 0.18).rounded()))
+        let clipY = oy + max(1, (by - oy) - max(1, Int((Double(s) * 0.09).rounded())))
+
+        var nubW = max(2, Int((Double(clipW) * 0.55).rounded()))
+        if (clipW - nubW) % 2 == 1 { nubW += 1 }
+        let nubX = clipX + (clipW - nubW) / 2
+        let nubH = max(1, clipY - oy)
+
+        // Board outline
+        fillRect(&buf, size: imgSize, x: bx, y: by, w: bw, h: stroke, color: color)
+        fillRect(&buf, size: imgSize, x: bx, y: by + bh - stroke, w: bw, h: stroke, color: color)
+        fillRect(&buf, size: imgSize, x: bx, y: by, w: stroke, h: bh, color: color)
+        fillRect(&buf, size: imgSize, x: bx + bw - stroke, y: by, w: stroke, h: bh, color: color)
+
+        // Clear small side notches on top edge so the clip separates cleanly
+        let gap = stroke >= 2 ? max(1, stroke / 2) : 1
+        let yStart = max(0, by)
+        let yEnd = min(imgSize, by + stroke)
+        if yStart < yEnd {
+            let lStart = max(bx + stroke, clipX - gap)
+            let lEnd = min(imgSize, clipX)
+            let rStart = max(0, clipX + clipW)
+            let rEnd = min(bx + bw - stroke, clipX + clipW + gap)
+            for py in yStart..<yEnd {
+                if lStart < lEnd {
+                    for px in lStart..<lEnd {
+                        let idx = (py * imgSize + px) * 4
+                        buf[idx] = 0; buf[idx + 1] = 0; buf[idx + 2] = 0; buf[idx + 3] = 0
+                    }
+                }
+                if rStart < rEnd {
+                    for px in rStart..<rEnd {
+                        let idx = (py * imgSize + px) * 4
+                        buf[idx] = 0; buf[idx + 1] = 0; buf[idx + 2] = 0; buf[idx + 3] = 0
+                    }
+                }
+            }
+        }
+
+        // Solid top clip + raised nub
+        fillRect(&buf, size: imgSize, x: nubX, y: oy, w: nubW, h: nubH, color: color)
+        fillRect(&buf, size: imgSize, x: clipX, y: clipY, w: clipW, h: clipH, color: color)
+
+        // Text lines centered vertically inside the board
+        let padX = stroke + max(1, Int((Double(s) * 0.08).rounded()))
+        let lx = bx + padX
+        let lw = (bx + bw - padX) - lx
+        let itop = max(by + stroke, clipY + clipH) + max(1, Int((Double(s) * 0.08).rounded()))
+        let ibot = by + bh - stroke - max(1, Int((Double(s) * 0.08).rounded()))
+        let ih = ibot - itop
+        let lh = stroke
+        guard lw >= 2, ih >= lh else { return }
+
+        let lines: [(Int, Int)]
+        if ih >= 3 * lh + 2 {
+            let lineGap = max(1, (ih - 3 * lh) / 2)
+            let blockH = 3 * lh + 2 * lineGap
+            let y0 = itop + (ih - blockH) / 2
+            lines = [
+                (y0, lw),
+                (y0 + lh + lineGap, lw),
+                (y0 + 2 * (lh + lineGap), max(2, Int((Double(lw) * 0.65).rounded()))),
+            ]
+        } else if ih >= 2 * lh + 1 {
+            let lineGap = max(1, ih - 2 * lh)
+            let y0 = itop + (ih - (2 * lh + lineGap)) / 2
+            lines = [
+                (y0, lw),
+                (y0 + lh + lineGap, max(2, Int((Double(lw) * 0.70).rounded()))),
+            ]
+        } else {
+            lines = [(itop + (ih - lh) / 2, lw)]
+        }
+        for (ly, w) in lines {
+            fillRect(&buf, size: imgSize, x: lx, y: ly, w: w, h: lh, color: color)
+        }
+    }
+
+    /// Creates a crisp Retina-ready monochrome template NSImage for the macOS menu bar,
+    /// optionally cross-fading from the clipboard glyph (clipAlpha=1) to "2FA" (clipAlpha=0).
+    static func menuBarTemplateImage(clipAlpha: Double = 0.0) -> NSImage {
+        let ca = max(0.0, min(1.0, clipAlpha))
+        let la = 1.0 - ca
         let rep1x = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: 22,
@@ -228,17 +333,29 @@ enum Art {
 
         func fillRectRep(_ rep: NSBitmapImageRep, w: Int, h: Int) {
             let sq = max(w, h)
-            var buf = [UInt8](repeating: 0, count: sq * sq * 4)
             let padY = max(1, (sq - h) / 2)
-            drawLabel(&buf, imgSize: sq, ax: 0, ay: padY, aw: w, ah: h, color: (0, 0, 0, 255))
+            var clipBuf = [UInt8](repeating: 0, count: sq * sq * 4)
+            var labelBuf = [UInt8](repeating: 0, count: sq * sq * 4)
+            if ca > 0 {
+                drawClipboard(&clipBuf, imgSize: sq, ax: 0, ay: padY, aw: w, ah: h, color: (0, 0, 0, 255))
+            }
+            if la > 0 {
+                drawLabel(&labelBuf, imgSize: sq, ax: 0, ay: padY, aw: w, ah: h, color: (0, 0, 0, 255))
+            }
             if let dst = rep.bitmapData {
                 let rowBytes = w * 4
                 let srcStride = sq * 4
                 for y in 0..<h {
                     let srcOff = (y + padY) * srcStride
                     let dstOff = y * rowBytes
-                    for i in 0..<rowBytes {
-                        dst[dstOff + i] = buf[srcOff + i]
+                    for x in 0..<w {
+                        let si = srcOff + x * 4
+                        let di = dstOff + x * 4
+                        let a = UInt8(min(255.0, (Double(clipBuf[si + 3]) * ca + Double(labelBuf[si + 3]) * la).rounded()))
+                        dst[di] = 0
+                        dst[di + 1] = 0
+                        dst[di + 2] = 0
+                        dst[di + 3] = a
                     }
                 }
             }

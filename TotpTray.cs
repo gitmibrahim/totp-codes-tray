@@ -220,7 +220,6 @@ class Account
     public HMACSHA1 Hmac;                 // created once, reused for every code
     public long Counter = -1;
     public string Code = "";
-    public DateTime CopiedUntil = DateTime.MinValue;
 }
 
 // Secrets (and in v2, account names too) are encrypted with Windows DPAPI (current user),
@@ -2028,6 +2027,106 @@ static class Art
         catch (Exception) { return false; }
     }
 
+    static void DrawClipboard(Bitmap bmp, Rectangle area, Color color)
+    {
+        int s = Math.Min(area.Width, area.Height);
+        if (s < 8) return;
+        int ox = area.X + (area.Width - s) / 2;
+        int oy = area.Y + (area.Height - s) / 2;
+
+        int stroke = Math.Max(1, (int)Math.Round(s / 13.5));
+        int bw = Math.Max(8, (int)Math.Round(s * 0.75));
+        if ((s - bw) % 2 == 1) bw--;
+        int bx = ox + (s - bw) / 2;
+        int by = oy + Math.Max(stroke + 1, (int)Math.Round(s * 0.17));
+        int bh = s - (by - oy) - (s <= 18 ? 0 : Math.Max(0, (int)Math.Round(s * 0.03)));
+
+        int clipW = Math.Max(4, (int)Math.Round(bw * 0.50));
+        if ((bw - clipW) % 2 == 1) clipW++;
+        int clipX = bx + (bw - clipW) / 2;
+        int clipH = Math.Max(3, (int)Math.Round(s * 0.18));
+        int clipY = oy + Math.Max(1, (by - oy) - Math.Max(1, (int)Math.Round(s * 0.09)));
+
+        int nubW = Math.Max(2, (int)Math.Round(clipW * 0.55));
+        if ((clipW - nubW) % 2 == 1) nubW++;
+        int nubX = clipX + (clipW - nubW) / 2;
+        int nubH = Math.Max(1, clipY - oy);
+
+        using (Graphics g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.None;
+            using (SolidBrush brush = new SolidBrush(color))
+            {
+                // Board outline
+                g.FillRectangle(brush, bx, by, bw, stroke);
+                g.FillRectangle(brush, bx, by + bh - stroke, bw, stroke);
+                g.FillRectangle(brush, bx, by, stroke, bh);
+                g.FillRectangle(brush, bx + bw - stroke, by, stroke, bh);
+
+                // Clear small side notches on top edge so the clip separates cleanly
+                int gap = stroke >= 2 ? Math.Max(1, stroke / 2) : 1;
+                int yStart = Math.Max(0, by);
+                int yEnd = Math.Min(bmp.Height, by + stroke);
+                for (int py = yStart; py < yEnd; py++)
+                {
+                    for (int px = Math.Max(bx + stroke, clipX - gap); px < Math.Min(bmp.Width, clipX); px++)
+                        if (px >= 0) bmp.SetPixel(px, py, Color.Transparent);
+                    for (int px = Math.Max(0, clipX + clipW); px < Math.Min(bmp.Width, Math.Min(bx + bw - stroke, clipX + clipW + gap)); px++)
+                        bmp.SetPixel(px, py, Color.Transparent);
+                }
+
+                // Solid top clip + raised nub
+                g.FillRectangle(brush, nubX, oy, nubW, nubH);
+                g.FillRectangle(brush, clipX, clipY, clipW, clipH);
+
+                // Text lines centered vertically inside the board
+                int padX = stroke + Math.Max(1, (int)Math.Round(s * 0.08));
+                int lx = bx + padX;
+                int lw = (bx + bw - padX) - lx;
+                int itop = Math.Max(by + stroke, clipY + clipH) + Math.Max(1, (int)Math.Round(s * 0.08));
+                int ibot = by + bh - stroke - Math.Max(1, (int)Math.Round(s * 0.08));
+                int ih = ibot - itop;
+                int lh = stroke;
+                if (lw < 2 || ih < lh) return;
+                if (ih >= 3 * lh + 2)
+                {
+                    int lineGap = Math.Max(1, (ih - 3 * lh) / 2);
+                    int blockH = 3 * lh + 2 * lineGap;
+                    int y0 = itop + (ih - blockH) / 2;
+                    g.FillRectangle(brush, lx, y0, lw, lh);
+                    g.FillRectangle(brush, lx, y0 + lh + lineGap, lw, lh);
+                    g.FillRectangle(brush, lx, y0 + 2 * (lh + lineGap), Math.Max(2, (int)Math.Round(lw * 0.65)), lh);
+                }
+                else if (ih >= 2 * lh + 1)
+                {
+                    int lineGap = Math.Max(1, ih - 2 * lh);
+                    int y0 = itop + (ih - (2 * lh + lineGap)) / 2;
+                    g.FillRectangle(brush, lx, y0, lw, lh);
+                    g.FillRectangle(brush, lx, y0 + lh + lineGap, Math.Max(2, (int)Math.Round(lw * 0.70)), lh);
+                }
+                else
+                {
+                    g.FillRectangle(brush, lx, itop + (ih - lh) / 2, lw, lh);
+                }
+            }
+        }
+    }
+
+    static Icon IconFromBitmap(Bitmap bmp)
+    {
+        IntPtr hIcon = bmp.GetHicon();
+        try
+        {
+            using (Icon temp = Icon.FromHandle(hIcon))
+                return (Icon)temp.Clone();
+        }
+        finally
+        {
+            Win32.DestroyIcon(hIcon);
+        }
+    }
+
     // Tray icon: just the letters on a transparent background, white or near-black
     public static Icon TrayIcon(bool lightTaskbar)
     {
@@ -2040,17 +2139,47 @@ static class Art
                 g.Clear(Color.Transparent);
                 DrawLabel(g, new Rectangle(0, 0, s, s), lightTaskbar ? Color.FromArgb(24, 24, 24) : Color.White);
             }
-            IntPtr hIcon = bmp.GetHicon();
-            try
+            return IconFromBitmap(bmp);
+        }
+    }
+
+    // Pre-rendered cross-fade frames: index 0 = regular "2FA", index steps = solid clipboard.
+    public static Icon[] TrayIconFrames(bool lightTaskbar, int steps)
+    {
+        int s = SystemInformation.SmallIconSize.Width;
+        if (s < 16) s = 16;
+        Color fg = lightTaskbar ? Color.FromArgb(24, 24, 24) : Color.White;
+        Icon[] frames = new Icon[steps + 1];
+        using (Bitmap labelBmp = new Bitmap(s, s))
+        using (Bitmap clipBmp = new Bitmap(s, s))
+        using (Bitmap outBmp = new Bitmap(s, s))
+        {
+            using (Graphics g = Graphics.FromImage(labelBmp))
             {
-                using (Icon temp = Icon.FromHandle(hIcon))
-                    return (Icon)temp.Clone();
+                g.Clear(Color.Transparent);
+                DrawLabel(g, new Rectangle(0, 0, s, s), fg);
             }
-            finally
+            DrawClipboard(clipBmp, new Rectangle(0, 0, s, s), fg);
+
+            for (int step = 0; step <= steps; step++)
             {
-                Win32.DestroyIcon(hIcon);
+                if (step == 0) { frames[step] = IconFromBitmap(labelBmp); continue; }
+                if (step == steps) { frames[step] = IconFromBitmap(clipBmp); continue; }
+                double ca = (double)step / steps;
+                double la = 1.0 - ca;
+                for (int y = 0; y < s; y++)
+                {
+                    for (int x = 0; x < s; x++)
+                    {
+                        int a = (int)Math.Round(clipBmp.GetPixel(x, y).A * ca + labelBmp.GetPixel(x, y).A * la);
+                        if (a > 255) a = 255;
+                        outBmp.SetPixel(x, y, a > 0 ? Color.FromArgb(a, fg.R, fg.G, fg.B) : Color.Transparent);
+                    }
+                }
+                frames[step] = IconFromBitmap(outBmp);
             }
         }
+        return frames;
     }
 
     static GraphicsPath RoundedRect(Rectangle rc, int radius)
@@ -2132,12 +2261,11 @@ static class Art
 
 // ---------------------------------------------------------------- the code list (owner-drawn)
 
-// One control paints every row edge-to-edge (name, code, transient "Copied" state).
+// One control paints every row edge-to-edge (name, code).
 class CodeList : Panel
 {
     public const int RowW = 278;
     public const int RowH = 62;
-    public const double CopyFlashDurationSec = 0.40;
     static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     static readonly TextFormatFlags LeftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -2238,38 +2366,6 @@ class CodeList : Panel
         Cursor = (i >= 0 && i < Items.Count) ? Cursors.Hand : Cursors.Default;
     }
 
-    public bool HasActiveCopyFlash()
-    {
-        DateTime utc = DateTime.UtcNow;
-        for (int i = 0; i < Items.Count; i++)
-        {
-            if (utc < Items[i].CopiedUntil) return true;
-        }
-        return false;
-    }
-
-    static Color Blend(Color baseColor, Color accent, double amount)
-    {
-        if (amount <= 0.0) return baseColor;
-        if (amount >= 1.0) return accent;
-        int r = (int)Math.Round(baseColor.R + (accent.R - baseColor.R) * amount);
-        int g = (int)Math.Round(baseColor.G + (accent.G - baseColor.G) * amount);
-        int b = (int)Math.Round(baseColor.B + (accent.B - baseColor.B) * amount);
-        return Color.FromArgb(r, g, b);
-    }
-
-    public static double CopyFlashAmount(double remainingSec)
-    {
-        if (remainingSec <= 0.0) return 0.0;
-        double t = 1.0 - (remainingSec / CopyFlashDurationSec);
-        if (t < 0.0) t = 0.0;
-        if (t > 1.0) t = 1.0;
-        if (t < 0.25) return 0.28;
-        if (t < 0.42) return 0.07;
-        if (t < 0.72) return 0.24;
-        return 0.24 * (1.0 - (t - 0.72) / 0.28);
-    }
-
     static string Group(string code)
     {
         return code.Length == 6 ? code.Substring(0, 3) + " " + code.Substring(3) : code;
@@ -2286,31 +2382,19 @@ class CodeList : Panel
             return;
         }
 
-        DateTime utc = DateTime.UtcNow;
-
         ClampScroll();
         for (int i = 0; i < Items.Count; i++)
         {
             Account a = Items[i];
             int y = i * RowH - scrollOffset;
             if (y + RowH <= 0 || y >= Height) continue;
-            double remainingCopy = (a.CopiedUntil - utc).TotalSeconds;
-            bool isCopied = remainingCopy > 0.0;
             Color bg = (i == Selected) ? Pal.Sel : ((i % 2 == 0) ? Pal.Bg : Pal.RowAlt);
-            if (isCopied)
-                bg = Blend(bg, Pal.Green, CopyFlashAmount(remainingCopy));
             using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, 0, y, RowW, RowH);
 
             TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(16, y + 6, RowW - 30, 22), Pal.Name,
                 LeftFlags | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, a.Hmac == null ? "invalid key" : Group(a.Code), Fonts.Code,
                 new Rectangle(14, y + 25, 190, 32), Pal.Text, LeftFlags);
-
-            if (isCopied)
-            {
-                TextRenderer.DrawText(g, "Copied", Fonts.Secs, new Rectangle(RowW - 92, y + 29, 80, 24), Pal.Green,
-                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-            }
 
             if (i < Items.Count - 1)
             {
@@ -2931,7 +3015,6 @@ class PopupForm : Form
     readonly Button btnUpdate = new Button();
     readonly ToolTip tip = new ToolTip();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    readonly System.Windows.Forms.Timer copyCloseTimer = new System.Windows.Forms.Timer();
     readonly Win32.LowLevelMouseProc mouseProc;
     IntPtr mouseHook = IntPtr.Zero;
     const double TypeAheadTimeoutMs = 1000.0;
@@ -2943,6 +3026,7 @@ class PopupForm : Form
 
     public DateTime LastHideUtc = DateTime.MinValue;
     public event Action ImportRequested;
+    public event Action<string> AccountCopied;
     public event Action ExportRequested;
     public event Action CameraScanRequested;
     public event Action UpdateRequested;
@@ -3059,14 +3143,6 @@ class PopupForm : Form
         {
             UpdateCodes();
             footer.TickAnimation();
-            if (list.HasActiveCopyFlash()) list.Invalidate();
-        };
-
-        copyCloseTimer.Interval = (int)Math.Round(CodeList.CopyFlashDurationSec * 1000.0);
-        copyCloseTimer.Tick += delegate
-        {
-            copyCloseTimer.Stop();
-            if (Visible) HidePopup(true);
         };
 
         Deactivate += delegate { if (Visible) HidePopup(false); };
@@ -3311,19 +3387,15 @@ class PopupForm : Form
     {
         if (a == null || string.IsNullOrEmpty(a.Code)) return false;
         SafeClipboard.SetSensitive(a.Code, 30);
-        DateTime until = DateTime.UtcNow.AddSeconds(CodeList.CopyFlashDurationSec);
-        for (int i = 0; i < accounts.Count; i++)
-            accounts[i].CopiedUntil = DateTime.MinValue;
-        a.CopiedUntil = until;
-        list.Invalidate();
         return true;
     }
 
     void CopyAndClose(Account a)
     {
         if (!CopyAccount(a)) return;
-        copyCloseTimer.Stop();
-        copyCloseTimer.Start();
+        string name = a.Name;
+        HidePopup(true);
+        if (AccountCopied != null) AccountCopied(name);
     }
 
     void AddAccount()
@@ -3485,9 +3557,6 @@ class PopupForm : Form
 
     public void HidePopup(bool restoreFocus)
     {
-        copyCloseTimer.Stop();
-        for (int i = 0; i < accounts.Count; i++)
-            accounts[i].CopiedUntil = DateTime.MinValue;
         ResetTypeAhead();
         StopMouseHook();
         timer.Stop();
@@ -3503,7 +3572,6 @@ class PopupForm : Form
     {
         if (disposing)
         {
-            copyCloseTimer.Dispose();
             timer.Dispose();
             StopMouseHook();
         }
@@ -6053,6 +6121,13 @@ class TrayApp : ApplicationContext
     readonly PopupForm popup;
     readonly HotKeyManager hotKey;
     readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer copyIconTimer = new System.Windows.Forms.Timer();
+    const double CopyIconDurationSec = 2.0;
+    const double CopyIconHoldFrac = 0.32;
+    const int CopyIconSteps = 16;
+    Icon[] trayFadeIcons;
+    DateTime copyAnimStart = DateTime.MinValue;
+    int lastCopyFrame = -1;
     ToolStripMenuItem shortcutMenuItem;
     ToolStripMenuItem updateMenuItem;
     ImportForm activeImport;
@@ -6089,6 +6164,7 @@ class TrayApp : ApplicationContext
         popup.ExportRequested += OpenExportDialog;
         popup.CameraScanRequested += OpenQuickCameraScan;
         popup.UpdateRequested += delegate { if (availableUpdate != null) OpenUpdateDialog(availableUpdate); };
+        popup.AccountCopied += ShowCopiedFeedback;
         IntPtr warm = popup.Handle;             // create the window now so the first click/hotkey is instant
         GC.KeepAlive(warm);
 
@@ -6097,7 +6173,10 @@ class TrayApp : ApplicationContext
         hotKey.Apply(ShortcutSpec.Parse(Settings.Shortcut));
 
         lightTaskbar = Art.TaskbarIsLight();
-        tray.Icon = Art.TrayIcon(lightTaskbar);
+        trayFadeIcons = Art.TrayIconFrames(lightTaskbar, CopyIconSteps);
+        tray.Icon = trayFadeIcons[0];
+        copyIconTimer.Interval = 50;
+        copyIconTimer.Tick += OnCopyIconTick;
         SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
         tray.ContextMenuStrip = BuildMenu();
         UpdateShortcutLabels();
@@ -6188,14 +6267,73 @@ class TrayApp : ApplicationContext
         return m;
     }
 
+    void ShowCopiedFeedback(string accountName)
+    {
+        if (trayFadeIcons == null || trayFadeIcons.Length == 0) return;
+        copyAnimStart = DateTime.UtcNow;
+        lastCopyFrame = CopyIconSteps;
+        tray.Icon = trayFadeIcons[CopyIconSteps];
+        string text = "Copied " + accountName;
+        tray.Text = text.Length <= 63 ? text : text.Substring(0, 63);
+        copyIconTimer.Stop();
+        copyIconTimer.Start();
+    }
+
+    void OnCopyIconTick(object sender, EventArgs e)
+    {
+        if (trayFadeIcons == null || trayFadeIcons.Length == 0)
+        {
+            copyIconTimer.Stop();
+            return;
+        }
+        double t = (DateTime.UtcNow - copyAnimStart).TotalSeconds / CopyIconDurationSec;
+        if (t >= 1.0)
+        {
+            copyIconTimer.Stop();
+            lastCopyFrame = -1;
+            tray.Icon = trayFadeIcons[0];
+            UpdateShortcutLabels();
+            return;
+        }
+        double clipAlpha;
+        if (t <= CopyIconHoldFrac)
+        {
+            clipAlpha = 1.0;
+        }
+        else
+        {
+            double p = (t - CopyIconHoldFrac) / (1.0 - CopyIconHoldFrac);
+            if (p < 0.0) p = 0.0;
+            if (p > 1.0) p = 1.0;
+            double smooth = p * p * (3.0 - 2.0 * p);
+            clipAlpha = 1.0 - smooth;
+        }
+        int idx = (int)Math.Round(clipAlpha * CopyIconSteps);
+        if (idx < 0) idx = 0;
+        if (idx > CopyIconSteps) idx = CopyIconSteps;
+        if (idx != lastCopyFrame)
+        {
+            lastCopyFrame = idx;
+            tray.Icon = trayFadeIcons[idx];
+        }
+    }
+
     void ExitApp()
     {
+        copyIconTimer.Stop();
+        copyIconTimer.Dispose();
         updateTimer.Stop();
         updateTimer.Dispose();
         hotKey.Dispose();
         SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
         tray.Visible = false;
         tray.Dispose();
+        if (trayFadeIcons != null)
+        {
+            for (int i = 0; i < trayFadeIcons.Length; i++)
+                if (trayFadeIcons[i] != null) trayFadeIcons[i].Dispose();
+            trayFadeIcons = null;
+        }
         ExitThread();
     }
 
@@ -6394,9 +6532,16 @@ class TrayApp : ApplicationContext
         bool light = Art.TaskbarIsLight();
         if (light == lightTaskbar) return;
         lightTaskbar = light;
-        Icon oldIcon = tray.Icon;
-        tray.Icon = Art.TrayIcon(light);
-        if (oldIcon != null) oldIcon.Dispose();
+        Icon[] oldFrames = trayFadeIcons;
+        trayFadeIcons = Art.TrayIconFrames(light, CopyIconSteps);
+        tray.Icon = (lastCopyFrame >= 0 && lastCopyFrame < trayFadeIcons.Length)
+            ? trayFadeIcons[lastCopyFrame]
+            : trayFadeIcons[0];
+        if (oldFrames != null)
+        {
+            for (int i = 0; i < oldFrames.Length; i++)
+                if (oldFrames[i] != null) oldFrames[i].Dispose();
+        }
     }
 
     // Left-click toggles the popup. Ignore the click that just closed it by taking focus away.

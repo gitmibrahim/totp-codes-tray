@@ -279,7 +279,6 @@ class Account:
     secret: Optional[bytes] = None
     counter: int = -1
     code: str = ""
-    copied_until: float = 0.0
 
 
 def _derive_subkey(master: bytes, label: bytes) -> bytes:

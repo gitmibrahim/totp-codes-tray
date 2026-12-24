@@ -143,12 +143,127 @@ def _rounded_rect_alpha(x: float, y: float, size: int, radius: float) -> float:
     return hits / 4.0
 
 
+def _draw_clipboard(
+    buf: bytearray,
+    img_size: int,
+    ax: int,
+    ay: int,
+    aw: int,
+    ah: int,
+    color: Tuple[int, int, int, int],
+) -> None:
+    """Pixel-aligned monochrome clipboard glyph matching TotpTray.cs and Art.swift."""
+    s = min(aw, ah)
+    if s < 8:
+        return
+    ox = ax + (aw - s) // 2
+    oy = ay + (ah - s) // 2
+
+    stroke = max(1, round(s / 13.5))
+    bw = max(8, round(s * 0.75))
+    if (s - bw) % 2 == 1:
+        bw -= 1
+    bx = ox + (s - bw) // 2
+    by = oy + max(stroke + 1, round(s * 0.17))
+    bh = s - (by - oy) - (0 if s <= 18 else max(0, round(s * 0.03)))
+
+    clip_w = max(4, round(bw * 0.50))
+    if (bw - clip_w) % 2 == 1:
+        clip_w += 1
+    clip_x = bx + (bw - clip_w) // 2
+    clip_h = max(3, round(s * 0.18))
+    clip_y = oy + max(1, (by - oy) - max(1, round(s * 0.09)))
+
+    nub_w = max(2, round(clip_w * 0.55))
+    if (clip_w - nub_w) % 2 == 1:
+        nub_w += 1
+    nub_x = clip_x + (clip_w - nub_w) // 2
+    nub_h = max(1, clip_y - oy)
+
+    # Board outline
+    _fill_rect(buf, img_size, bx, by, bw, stroke, color)
+    _fill_rect(buf, img_size, bx, by + bh - stroke, bw, stroke, color)
+    _fill_rect(buf, img_size, bx, by, stroke, bh, color)
+    _fill_rect(buf, img_size, bx + bw - stroke, by, stroke, bh, color)
+
+    # Clear small side notches on top edge so the clip separates cleanly
+    gap = max(1, stroke // 2) if stroke >= 2 else 1
+    for py in range(max(0, by), min(img_size, by + stroke)):
+        for px in range(max(bx + stroke, clip_x - gap), clip_x):
+            if 0 <= px < img_size:
+                idx = (py * img_size + px) * 4
+                buf[idx] = buf[idx + 1] = buf[idx + 2] = buf[idx + 3] = 0
+        for px in range(clip_x + clip_w, min(bx + bw - stroke, clip_x + clip_w + gap)):
+            if 0 <= px < img_size:
+                idx = (py * img_size + px) * 4
+                buf[idx] = buf[idx + 1] = buf[idx + 2] = buf[idx + 3] = 0
+
+    # Solid top clip + raised nub
+    _fill_rect(buf, img_size, nub_x, oy, nub_w, nub_h, color)
+    _fill_rect(buf, img_size, clip_x, clip_y, clip_w, clip_h, color)
+
+    # Text lines centered vertically inside the board
+    pad_x = stroke + max(1, round(s * 0.08))
+    lx = bx + pad_x
+    lw = (bx + bw - pad_x) - lx
+    itop = max(by + stroke, clip_y + clip_h) + max(1, round(s * 0.08))
+    ibot = by + bh - stroke - max(1, round(s * 0.08))
+    ih = ibot - itop
+    lh = stroke
+    if lw < 2 or ih < lh:
+        return
+    if ih >= 3 * lh + 2:
+        line_gap = max(1, (ih - 3 * lh) // 2)
+        block_h = 3 * lh + 2 * line_gap
+        y0 = itop + (ih - block_h) // 2
+        lines = [
+            (y0, lw),
+            (y0 + lh + line_gap, lw),
+            (y0 + 2 * (lh + line_gap), max(2, round(lw * 0.65))),
+        ]
+    elif ih >= 2 * lh + 1:
+        line_gap = max(1, ih - 2 * lh)
+        y0 = itop + (ih - (2 * lh + line_gap)) // 2
+        lines = [
+            (y0, lw),
+            (y0 + lh + line_gap, max(2, round(lw * 0.70))),
+        ]
+    else:
+        lines = [(itop + (ih - lh) // 2, lw)]
+    for ly, w in lines:
+        _fill_rect(buf, img_size, lx, ly, w, lh, color)
+
+
 def render_tray_rgba(size: int = 24, light_panel: bool = False) -> bytes:
     """Monochrome '2FA' tray icon on a transparent background."""
     buf = _make_rgba_buffer(size)
     color = (24, 24, 24, 255) if light_panel else (255, 255, 255, 255)
     _draw_label(buf, size, 0, 0, size, size, color)
     return bytes(buf)
+
+
+def render_tray_fade_rgba(
+    size: int = 24, light_panel: bool = False, clip_alpha: float = 1.0
+) -> bytes:
+    """Cross-fade between the monochrome clipboard icon and the '2FA' tray icon."""
+    ca = max(0.0, min(1.0, float(clip_alpha)))
+    rgb = (24, 24, 24) if light_panel else (255, 255, 255)
+    clip_buf = _make_rgba_buffer(size)
+    if ca > 0.0:
+        _draw_clipboard(clip_buf, size, 0, 0, size, size, (rgb[0], rgb[1], rgb[2], 255))
+    label_buf = _make_rgba_buffer(size)
+    if ca < 1.0:
+        _draw_label(label_buf, size, 0, 0, size, size, (rgb[0], rgb[1], rgb[2], 255))
+    out = _make_rgba_buffer(size)
+    la = 1.0 - ca
+    for i in range(0, len(out), 4):
+        a = int(min(255, round(clip_buf[i + 3] * ca + label_buf[i + 3] * la)))
+        if a > 0:
+            out[i] = rgb[0]
+            out[i + 1] = rgb[1]
+            out[i + 2] = rgb[2]
+            out[i + 3] = a
+    return bytes(out)
 
 
 def render_badge_rgba(size: int = 64) -> bytes:

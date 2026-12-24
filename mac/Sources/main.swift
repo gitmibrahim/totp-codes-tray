@@ -99,6 +99,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var availableUpdate: UpdateInfo?
     private var checkingUpdate = false
     private var updateTimer: Timer?
+    private var copyIconTimer: Timer?
+    private var copyAnimStart: TimeInterval = 0
+    private var lastCopyFrame = -1
+    private var trayFadeImages: [NSImage] = []
+    private static let copyIconDuration: TimeInterval = 2.0
+    private static let copyIconHoldFrac: Double = 0.32
+    private static let copyIconSteps = 16
 
     private var activeImport: ImportWindowController?
     private var activeExport: ExportWindowController?
@@ -148,6 +155,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onUpdate: { [weak self] in
                 guard let self = self, let info = self.availableUpdate else { return }
                 self.openUpdateDialog(info)
+            },
+            onCopied: { [weak self] name in
+                self?.showCopiedFeedback(accountName: name)
             }
         )
 
@@ -185,6 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        copyIconTimer?.invalidate()
+        copyIconTimer = nil
         updateTimer?.invalidate()
         hotKeyManager?.unregister()
         ipc.close()
@@ -222,9 +234,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func buildStatusItem() {
+        trayFadeImages = (0...Self.copyIconSteps).map { step in
+            Art.menuBarTemplateImage(clipAlpha: Double(step) / Double(Self.copyIconSteps))
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
-            btn.image = Art.menuBarTemplateImage()
+            btn.image = trayFadeImages.first ?? Art.menuBarTemplateImage()
             btn.imagePosition = .imageOnly
             btn.toolTip = AppConfig.appName
             btn.target = self
@@ -251,6 +266,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         contextMenu.addItem(NSMenuItem.separator())
         contextMenu.addItem(makeMenuItem("Quit", action: #selector(quitApp)))
+    }
+
+    private func showCopiedFeedback(accountName: String) {
+        guard !trayFadeImages.isEmpty else { return }
+        copyIconTimer?.invalidate()
+        copyAnimStart = ProcessInfo.processInfo.systemUptime
+        lastCopyFrame = Self.copyIconSteps
+        statusItem.button?.image = trayFadeImages[Self.copyIconSteps]
+        statusItem.button?.toolTip = "Copied \(accountName)"
+        copyIconTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            self?.tickCopyIcon()
+        }
+    }
+
+    private func tickCopyIcon() {
+        let elapsed = ProcessInfo.processInfo.systemUptime - copyAnimStart
+        let t = elapsed / Self.copyIconDuration
+        if t >= 1.0 {
+            copyIconTimer?.invalidate()
+            copyIconTimer = nil
+            lastCopyFrame = -1
+            statusItem.button?.image = trayFadeImages.first
+            statusItem.button?.toolTip = AppConfig.appName
+            return
+        }
+        let clipAlpha: Double
+        if t <= Self.copyIconHoldFrac {
+            clipAlpha = 1.0
+        } else {
+            let p = max(0.0, min(1.0, (t - Self.copyIconHoldFrac) / (1.0 - Self.copyIconHoldFrac)))
+            let smooth = p * p * (3.0 - 2.0 * p)
+            clipAlpha = 1.0 - smooth
+        }
+        let idx = max(0, min(Self.copyIconSteps, Int((clipAlpha * Double(Self.copyIconSteps)).rounded())))
+        if idx != lastCopyFrame {
+            lastCopyFrame = idx
+            statusItem.button?.image = trayFadeImages[idx]
+        }
     }
 
     private func makeMenuItem(_ title: String, action: Selector) -> NSMenuItem {

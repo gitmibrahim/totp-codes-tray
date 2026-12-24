@@ -340,7 +340,6 @@ final class Account {
     var secret: Data?
     var counter: Int64 = -1
     var code: String = ""
-    var copiedUntil: TimeInterval = 0
 
     init(name: String, key: String, secret: Data?) {
         self.name = name
