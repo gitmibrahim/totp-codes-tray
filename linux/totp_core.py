@@ -33,7 +33,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 APP_NAME = "TOTP Codes Tray"
 APP_ID = "totp-codes-tray"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 REPO_OWNER = "gitmibrahim"
 REPO_NAME = "totp-codes-tray"
 

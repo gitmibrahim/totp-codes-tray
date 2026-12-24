@@ -9,6 +9,11 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-24
+
+### Added
+- close immediately on copy and fade clipboard tray icon back to 2FA over 2s
+
 ## [1.4.0] - 2026-12-23
 
 ### Added
