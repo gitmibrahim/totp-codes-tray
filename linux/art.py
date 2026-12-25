@@ -6,6 +6,7 @@ badge icons (PNG) with zero external dependencies.
 
 from __future__ import annotations
 
+import math
 import os
 import struct
 import zlib
@@ -243,26 +244,125 @@ def render_tray_rgba(size: int = 24, light_panel: bool = False) -> bytes:
 
 
 def render_tray_fade_rgba(
-    size: int = 24, light_panel: bool = False, clip_alpha: float = 1.0
+    size: int = 24,
+    light_panel: bool = False,
+    clip_alpha: float = 1.0,
+    pulse_t: float | None = None,
 ) -> bytes:
-    """Cross-fade between the monochrome clipboard icon and the '2FA' tray icon."""
+    """Cross-fade between a pulsing blue clipboard icon (with subtle tinted body
+    and soft outer glow) and the monochrome '2FA' tray icon."""
     ca = max(0.0, min(1.0, float(clip_alpha)))
-    rgb = (24, 24, 24) if light_panel else (255, 255, 255)
+    la = 1.0 - ca
+    fg = (24, 24, 24) if light_panel else (255, 255, 255)
+
     clip_buf = _make_rgba_buffer(size)
     if ca > 0.0:
-        _draw_clipboard(clip_buf, size, 0, 0, size, size, (rgb[0], rgb[1], rgb[2], 255))
+        _draw_clipboard(clip_buf, size, 0, 0, size, size, (255, 255, 255, 255))
     label_buf = _make_rgba_buffer(size)
-    if ca < 1.0:
-        _draw_label(label_buf, size, 0, 0, size, size, (rgb[0], rgb[1], rgb[2], 255))
+    if la > 0.0:
+        _draw_label(label_buf, size, 0, 0, size, size, (fg[0], fg[1], fg[2], 255))
+
+    if pulse_t is None:
+        out = _make_rgba_buffer(size)
+        for i in range(0, len(out), 4):
+            a = int(min(255, round(clip_buf[i + 3] * ca + label_buf[i + 3] * la)))
+            if a > 0:
+                out[i], out[i + 1], out[i + 2], out[i + 3] = fg[0], fg[1], fg[2], a
+        return bytes(out)
+
+    # 4 punchy pulses over 3.0s (0.75s each)
+    cycles = 4.0
+    wave = 0.5 + 0.5 * math.cos(2.0 * math.pi * cycles * float(pulse_t))
+    beat = wave ** 0.8
+
+    if light_panel:
+        lo, hi = (15, 70, 195), (55, 150, 255)
+        fill_col, glow_col = (40, 130, 245), (45, 135, 250)
+    else:
+        lo, hi = (35, 100, 235), (150, 215, 255)
+        fill_col, glow_col = (60, 135, 255), (80, 155, 255)
+
+    cr = lo[0] + (hi[0] - lo[0]) * beat
+    cg = lo[1] + (hi[1] - lo[1]) * beat
+    cb = lo[2] + (hi[2] - lo[2]) * beat
+
+    clip_strength = ca * (0.76 + 0.24 * beat)
+    fill_alpha = ca * (0.14 + 0.30 * beat)
+    glow_strength = ca * beat * (0.28 if light_panel else 0.42)
+
+    # Clipboard board interior rect (mirrors _draw_clipboard)
+    stroke = max(1, round(size / 13.5))
+    bw = max(8, round(size * 0.75))
+    if (size - bw) % 2 == 1:
+        bw -= 1
+    bx = (size - bw) // 2
+    by = max(stroke + 1, round(size * 0.17))
+    bh = size - by - (0 if size <= 18 else max(0, round(size * 0.03)))
+
     out = _make_rgba_buffer(size)
-    la = 1.0 - ca
-    for i in range(0, len(out), 4):
-        a = int(min(255, round(clip_buf[i + 3] * ca + label_buf[i + 3] * la)))
-        if a > 0:
-            out[i] = rgb[0]
-            out[i + 1] = rgb[1]
-            out[i + 2] = rgb[2]
-            out[i + 3] = a
+    for y in range(size):
+        for x in range(size):
+            idx = (y * size + x) * 4
+            in_board = (bx <= x < bx + bw) and (by <= y < by + bh)
+
+            glow_cov = 0.0
+            if not in_board and glow_strength > 0.02:
+                max_a = 0
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < size and 0 <= ny < size:
+                        na = clip_buf[(ny * size + nx) * 4 + 3]
+                        if na > max_a:
+                            max_a = na
+                glow_cov = (max_a / 255.0) * glow_strength
+
+            r = g = b = a = 0.0
+            if glow_cov > 0.0:
+                r = glow_col[0] * glow_cov
+                g = glow_col[1] * glow_cov
+                b = glow_col[2] * glow_cov
+                a = glow_cov
+
+            if fill_alpha > 0.0 and in_board:
+                inv = 1.0 - fill_alpha
+                r = fill_col[0] * fill_alpha + r * inv
+                g = fill_col[1] * fill_alpha + g * inv
+                b = fill_col[2] * fill_alpha + b * inv
+                a = fill_alpha + a * inv
+
+            c_a = (clip_buf[idx + 3] / 255.0) * clip_strength
+            l_a = (label_buf[idx + 3] / 255.0) * la
+
+            if c_a > 0.0 and l_a > 0.0:
+                tot_a = min(1.0, c_a + l_a)
+                cl_w = c_a / (c_a + l_a)
+                fg_w = l_a / (c_a + l_a)
+                mr = cr * cl_w + fg[0] * fg_w
+                mg = cg * cl_w + fg[1] * fg_w
+                mb = cb * cl_w + fg[2] * fg_w
+                inv = 1.0 - tot_a
+                r = mr * tot_a + r * inv
+                g = mg * tot_a + g * inv
+                b = mb * tot_a + b * inv
+                a = tot_a + a * inv
+            elif c_a > 0.0:
+                inv = 1.0 - c_a
+                r = cr * c_a + r * inv
+                g = cg * c_a + g * inv
+                b = cb * c_a + b * inv
+                a = c_a + a * inv
+            elif l_a > 0.0:
+                inv = 1.0 - l_a
+                r = fg[0] * l_a + r * inv
+                g = fg[1] * l_a + g * inv
+                b = fg[2] * l_a + b * inv
+                a = l_a + a * inv
+
+            if a > 0.004:
+                out[idx] = int(min(255, round(r / a)))
+                out[idx + 1] = int(min(255, round(g / a)))
+                out[idx + 2] = int(min(255, round(b / a)))
+                out[idx + 3] = int(min(255, round(a * 255)))
     return bytes(out)
 
 

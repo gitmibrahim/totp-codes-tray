@@ -2621,24 +2621,36 @@ class TrayApp:
         # Check for updates 15s after startup, then every 12h
         GLib.timeout_add_seconds(15, self._periodic_update_check)
 
-    _COPY_ICON_DURATION = 2.0
-    _COPY_ICON_HOLD_FRAC = 0.32
-    _COPY_ICON_STEPS = 5
+    _COPY_ICON_DURATION = 3.0
+    _COPY_ICON_HOLD_FRAC = 0.35
+    _COPY_ICON_FRAMES = 24
+
+    @classmethod
+    def _copy_clip_alpha(cls, t: float) -> float:
+        if t <= cls._COPY_ICON_HOLD_FRAC:
+            return 1.0
+        p = max(
+            0.0,
+            min(1.0, (t - cls._COPY_ICON_HOLD_FRAC) / (1.0 - cls._COPY_ICON_HOLD_FRAC)),
+        )
+        return 1.0 - p * p * (3.0 - 2.0 * p)
 
     def _ensure_tray_icon_file(self) -> Tuple[str, str, bytes]:
         os.makedirs(self._tray_icon_dir, exist_ok=True)
         prefix = "totp-tray-dark" if self._light_panel else "totp-tray-light"
         frames: List[Tuple[str, bytes, GdkPixbuf.Pixbuf]] = []
-        for step in range(self._COPY_ICON_STEPS + 1):
+        for step in range(self._COPY_ICON_FRAMES + 1):
             if step == 0:
                 name = f"{prefix}-glyph"
                 rgba = render_tray_rgba(24, light_panel=self._light_panel)
             else:
+                t = (step - 1) / float(self._COPY_ICON_FRAMES)
                 name = f"{prefix}-clip-{step}"
                 rgba = render_tray_fade_rgba(
                     24,
                     light_panel=self._light_panel,
-                    clip_alpha=step / float(self._COPY_ICON_STEPS),
+                    clip_alpha=self._copy_clip_alpha(t),
+                    pulse_t=t,
                 )
             path = os.path.join(self._tray_icon_dir, name + ".png")
             write_png(path, rgba, 24)
@@ -2649,7 +2661,7 @@ class TrayApp:
     def _apply_tray_icon_step(self, step: int) -> None:
         if not self._tray_icon_frames:
             return
-        idx = max(0, min(self._COPY_ICON_STEPS, step))
+        idx = max(0, min(self._COPY_ICON_FRAMES, step))
         name, rgba, pixbuf = self._tray_icon_frames[idx]
         if self._sni is not None:
             self._sni.set_icon(name, rgba)
@@ -2675,14 +2687,14 @@ class TrayApp:
             self._copy_icon_timer_id = 0
 
     def _show_copied_feedback(self, account_name: str) -> None:
-        if not self._tray_icon_frames:
+        if len(self._tray_icon_frames) < 2:
             return
         self._cancel_copy_icon_timer()
         self._copy_anim_start = time.monotonic()
-        self._last_copy_step = self._COPY_ICON_STEPS
-        self._apply_tray_icon_step(self._COPY_ICON_STEPS)
+        self._last_copy_step = 1
+        self._apply_tray_icon_step(1)
         self._set_tray_tooltip(f"Copied {account_name}")
-        self._copy_icon_timer_id = GLib.timeout_add(60, self._tick_copy_icon)
+        self._copy_icon_timer_id = GLib.timeout_add(80, self._tick_copy_icon)
 
     def _tick_copy_icon(self) -> bool:
         t = (time.monotonic() - self._copy_anim_start) / self._COPY_ICON_DURATION
@@ -2692,16 +2704,7 @@ class TrayApp:
             self._apply_tray_icon_step(0)
             self._update_shortcut_labels()
             return False
-        if t <= self._COPY_ICON_HOLD_FRAC:
-            clip_alpha = 1.0
-        else:
-            p = max(
-                0.0,
-                min(1.0, (t - self._COPY_ICON_HOLD_FRAC) / (1.0 - self._COPY_ICON_HOLD_FRAC)),
-            )
-            smooth = p * p * (3.0 - 2.0 * p)
-            clip_alpha = 1.0 - smooth
-        step = max(0, min(self._COPY_ICON_STEPS, int(round(clip_alpha * self._COPY_ICON_STEPS))))
+        step = max(1, min(self._COPY_ICON_FRAMES, 1 + int(t * self._COPY_ICON_FRAMES)))
         if step != self._last_copy_step:
             self._last_copy_step = step
             self._apply_tray_icon_step(step)

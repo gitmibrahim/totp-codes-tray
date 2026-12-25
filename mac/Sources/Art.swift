@@ -301,6 +301,169 @@ enum Art {
         }
     }
 
+    /// Creates a crisp Retina-ready colored NSImage for the copy-feedback animation:
+    /// the entire clipboard glows and pulses blue (with subtle tinted body and soft outer
+    /// aura) while cross-fading back to the monochrome "2FA" glyph. Non-template so macOS
+    /// preserves the blue hue.
+    static func menuBarCopyFrameImage(lightPanel: Bool, t: Double, clipAlpha: Double) -> NSImage {
+        let ca = max(0.0, min(1.0, clipAlpha))
+        let la = 1.0 - ca
+        let fg: (Double, Double, Double) = lightPanel ? (24.0, 24.0, 24.0) : (255.0, 255.0, 255.0)
+
+        // 4 punchy pulses over 3.0s (0.75s each)
+        let cycles = 4.0
+        let wave = 0.5 + 0.5 * cos(2.0 * .pi * cycles * t)
+        let beat = pow(wave, 0.8)
+
+        let lo: (Double, Double, Double) = lightPanel ? (15.0, 70.0, 195.0) : (35.0, 100.0, 235.0)
+        let hi: (Double, Double, Double) = lightPanel ? (55.0, 150.0, 255.0) : (150.0, 215.0, 255.0)
+        let fillCol: (Double, Double, Double) = lightPanel ? (40.0, 130.0, 245.0) : (60.0, 135.0, 255.0)
+        let glowCol: (Double, Double, Double) = lightPanel ? (45.0, 135.0, 250.0) : (80.0, 155.0, 255.0)
+
+        let cr = lo.0 + (hi.0 - lo.0) * beat
+        let cg = lo.1 + (hi.1 - lo.1) * beat
+        let cb = lo.2 + (hi.2 - lo.2) * beat
+
+        let clipStrength = ca * (0.76 + 0.24 * beat)
+        let fillAlpha = ca * (0.14 + 0.30 * beat)
+        let glowStrength = ca * beat * (lightPanel ? 0.28 : 0.42)
+
+        let rep1x = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 22,
+            pixelsHigh: 18,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 22 * 4,
+            bitsPerPixel: 32
+        )!
+        let rep2x = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 44,
+            pixelsHigh: 36,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 44 * 4,
+            bitsPerPixel: 32
+        )!
+
+        func fillRectRep(_ rep: NSBitmapImageRep, w: Int, h: Int) {
+            let sq = max(w, h)
+            let padY = max(1, (sq - h) / 2)
+            let s = min(w, h)
+            let ox = (w - s) / 2
+            let oy = padY + (h - s) / 2
+
+            var clipBuf = [UInt8](repeating: 0, count: sq * sq * 4)
+            var labelBuf = [UInt8](repeating: 0, count: sq * sq * 4)
+            if ca > 0 {
+                drawClipboard(&clipBuf, imgSize: sq, ax: 0, ay: padY, aw: w, ah: h, color: (255, 255, 255, 255))
+            }
+            if la > 0 {
+                drawLabel(&labelBuf, imgSize: sq, ax: 0, ay: padY, aw: w, ah: h, color: (255, 255, 255, 255))
+            }
+
+            // Mirror drawClipboard board interior rect
+            let stroke = max(1, Int((Double(s) / 13.5).rounded()))
+            var bw = max(8, Int((Double(s) * 0.75).rounded()))
+            if (s - bw) % 2 == 1 { bw -= 1 }
+            let bx = ox + (s - bw) / 2
+            let by = oy + max(stroke + 1, Int((Double(s) * 0.17).rounded()))
+            let bh = s - (by - oy) - (s <= 18 ? 0 : max(0, Int((Double(s) * 0.03).rounded())))
+
+            guard let dst = rep.bitmapData else { return }
+            let rowBytes = w * 4
+            for y in 0..<h {
+                let sy = y + padY
+                let rowOff = sy * sq * 4
+                let dstOff = y * rowBytes
+                for x in 0..<w {
+                    let i = rowOff + x * 4
+                    let inBoard = (x >= bx && x < bx + bw && sy >= by && sy < by + bh)
+
+                    var glowCov = 0.0
+                    if !inBoard && glowStrength > 0.02 {
+                        var maxA = 0
+                        if x > 0 { maxA = max(maxA, Int(clipBuf[i - 4 + 3])) }
+                        if x + 1 < w { maxA = max(maxA, Int(clipBuf[i + 4 + 3])) }
+                        if sy > 0 { maxA = max(maxA, Int(clipBuf[i - sq * 4 + 3])) }
+                        if sy + 1 < sq { maxA = max(maxA, Int(clipBuf[i + sq * 4 + 3])) }
+                        glowCov = (Double(maxA) / 255.0) * glowStrength
+                    }
+
+                    var r = 0.0, g = 0.0, b = 0.0, a = 0.0
+                    if glowCov > 0.0 {
+                        r = glowCol.0 * glowCov
+                        g = glowCol.1 * glowCov
+                        b = glowCol.2 * glowCov
+                        a = glowCov
+                    }
+                    if fillAlpha > 0.0 && inBoard {
+                        let inv = 1.0 - fillAlpha
+                        r = fillCol.0 * fillAlpha + r * inv
+                        g = fillCol.1 * fillAlpha + g * inv
+                        b = fillCol.2 * fillAlpha + b * inv
+                        a = fillAlpha + a * inv
+                    }
+
+                    let cA = (Double(clipBuf[i + 3]) / 255.0) * clipStrength
+                    let lA = (Double(labelBuf[i + 3]) / 255.0) * la
+
+                    if cA > 0.0 && lA > 0.0 {
+                        let totA = min(1.0, cA + lA)
+                        let clW = cA / (cA + lA)
+                        let fgW = lA / (cA + lA)
+                        let mr = cr * clW + fg.0 * fgW
+                        let mg = cg * clW + fg.1 * fgW
+                        let mb = cb * clW + fg.2 * fgW
+                        let inv = 1.0 - totA
+                        r = mr * totA + r * inv
+                        g = mg * totA + g * inv
+                        b = mb * totA + b * inv
+                        a = totA + a * inv
+                    } else if cA > 0.0 {
+                        let inv = 1.0 - cA
+                        r = cr * cA + r * inv
+                        g = cg * cA + g * inv
+                        b = cb * cA + b * inv
+                        a = cA + a * inv
+                    } else if lA > 0.0 {
+                        let inv = 1.0 - lA
+                        r = fg.0 * lA + r * inv
+                        g = fg.1 * lA + g * inv
+                        b = fg.2 * lA + b * inv
+                        a = lA + a * inv
+                    }
+
+                    let di = dstOff + x * 4
+                    if a > 0.004 {
+                        dst[di] = UInt8(min(255.0, max(0.0, (r / a).rounded())))
+                        dst[di + 1] = UInt8(min(255.0, max(0.0, (g / a).rounded())))
+                        dst[di + 2] = UInt8(min(255.0, max(0.0, (b / a).rounded())))
+                        dst[di + 3] = UInt8(min(255.0, max(0.0, (a * 255.0).rounded())))
+                    } else {
+                        dst[di] = 0; dst[di + 1] = 0; dst[di + 2] = 0; dst[di + 3] = 0
+                    }
+                }
+            }
+        }
+
+        fillRectRep(rep1x, w: 22, h: 18)
+        fillRectRep(rep2x, w: 44, h: 36)
+
+        let img = NSImage(size: NSSize(width: 22, height: 18))
+        img.addRepresentation(rep1x)
+        img.addRepresentation(rep2x)
+        img.isTemplate = false
+        return img
+    }
+
     /// Creates a crisp Retina-ready monochrome template NSImage for the macOS menu bar,
     /// optionally cross-fading from the clipboard glyph (clipAlpha=1) to "2FA" (clipAlpha=0).
     static func menuBarTemplateImage(clipAlpha: Double = 0.0) -> NSImage {

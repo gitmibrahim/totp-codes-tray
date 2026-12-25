@@ -103,9 +103,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var copyAnimStart: TimeInterval = 0
     private var lastCopyFrame = -1
     private var trayFadeImages: [NSImage] = []
-    private static let copyIconDuration: TimeInterval = 2.0
-    private static let copyIconHoldFrac: Double = 0.32
-    private static let copyIconSteps = 16
+    private var lastMenuBarLight: Bool?
+    private static let copyIconDuration: TimeInterval = 3.0
+    private static let copyIconHoldFrac: Double = 0.35
+    private static let copyIconFrames = 48
 
     private var activeImport: ImportWindowController?
     private var activeExport: ExportWindowController?
@@ -233,19 +234,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    private func buildStatusItem() {
-        trayFadeImages = (0...Self.copyIconSteps).map { step in
-            Art.menuBarTemplateImage(clipAlpha: Double(step) / Double(Self.copyIconSteps))
+    private func isMenuBarLight() -> Bool {
+        if let match = statusItem?.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) {
+            return match == .aqua
         }
+        return false
+    }
+
+    private static func copyClipAlpha(t: Double) -> Double {
+        if t <= copyIconHoldFrac { return 1.0 }
+        let p = max(0.0, min(1.0, (t - copyIconHoldFrac) / (1.0 - copyIconHoldFrac)))
+        return 1.0 - p * p * (3.0 - 2.0 * p)
+    }
+
+    private func rebuildTrayFadeImages(lightBar: Bool) {
+        let resting = trayFadeImages.first ?? Art.menuBarTemplateImage()
+        var frames: [NSImage] = [resting]
+        frames.reserveCapacity(Self.copyIconFrames + 1)
+        for step in 1...Self.copyIconFrames {
+            let t = Double(step - 1) / Double(Self.copyIconFrames)
+            frames.append(
+                Art.menuBarCopyFrameImage(
+                    lightPanel: lightBar,
+                    t: t,
+                    clipAlpha: Self.copyClipAlpha(t: t)
+                )
+            )
+        }
+        trayFadeImages = frames
+        lastMenuBarLight = lightBar
+    }
+
+    private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let resting = Art.menuBarTemplateImage()
+        trayFadeImages = [resting]
         if let btn = statusItem.button {
-            btn.image = trayFadeImages.first ?? Art.menuBarTemplateImage()
+            btn.image = resting
             btn.imagePosition = .imageOnly
             btn.toolTip = AppConfig.appName
             btn.target = self
             btn.action = #selector(statusItemClicked(_:))
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        rebuildTrayFadeImages(lightBar: isMenuBarLight())
 
         contextMenu = NSMenu()
         contextMenu.addItem(makeMenuItem("Open codes", action: #selector(openCodes)))
@@ -269,11 +301,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showCopiedFeedback(accountName: String) {
-        guard !trayFadeImages.isEmpty else { return }
+        let lightBar = isMenuBarLight()
+        if trayFadeImages.count < 2 || lastMenuBarLight != lightBar {
+            rebuildTrayFadeImages(lightBar: lightBar)
+        }
+        guard trayFadeImages.count >= 2 else { return }
         copyIconTimer?.invalidate()
         copyAnimStart = ProcessInfo.processInfo.systemUptime
-        lastCopyFrame = Self.copyIconSteps
-        statusItem.button?.image = trayFadeImages[Self.copyIconSteps]
+        lastCopyFrame = 1
+        statusItem.button?.image = trayFadeImages[1]
         statusItem.button?.toolTip = "Copied \(accountName)"
         copyIconTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.tickCopyIcon()
@@ -291,15 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.toolTip = AppConfig.appName
             return
         }
-        let clipAlpha: Double
-        if t <= Self.copyIconHoldFrac {
-            clipAlpha = 1.0
-        } else {
-            let p = max(0.0, min(1.0, (t - Self.copyIconHoldFrac) / (1.0 - Self.copyIconHoldFrac)))
-            let smooth = p * p * (3.0 - 2.0 * p)
-            clipAlpha = 1.0 - smooth
-        }
-        let idx = max(0, min(Self.copyIconSteps, Int((clipAlpha * Double(Self.copyIconSteps)).rounded())))
+        let idx = max(1, min(Self.copyIconFrames, 1 + Int(t * Double(Self.copyIconFrames))))
         if idx != lastCopyFrame {
             lastCopyFrame = idx
             statusItem.button?.image = trayFadeImages[idx]

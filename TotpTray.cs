@@ -2143,13 +2143,149 @@ static class Art
         }
     }
 
-    // Pre-rendered cross-fade frames: index 0 = regular "2FA", index steps = solid clipboard.
-    public static Icon[] TrayIconFrames(bool lightTaskbar, int steps)
+    static double ClipAlphaAt(double t, double holdFrac)
+    {
+        if (t <= holdFrac) return 1.0;
+        double p = (t - holdFrac) / (1.0 - holdFrac);
+        if (p < 0.0) p = 0.0;
+        if (p > 1.0) p = 1.0;
+        return 1.0 - p * p * (3.0 - 2.0 * p);
+    }
+
+    static void RenderPulsingClipboardFrame(Bitmap labelBmp, Bitmap clipBmp, Bitmap outBmp, int s, bool lightTaskbar, double t, double holdFrac)
+    {
+        double ca = ClipAlphaAt(t, holdFrac);
+        double la = 1.0 - ca;
+        Color fg = lightTaskbar ? Color.FromArgb(24, 24, 24) : Color.White;
+
+        // 4 punchy pulses over 3.0s (0.75s each)
+        const double cycles = 4.0;
+        double wave = 0.5 + 0.5 * Math.Cos(2.0 * Math.PI * cycles * t);
+        double beat = Math.Pow(wave, 0.8);
+
+        double loR = lightTaskbar ? 15.0 : 35.0;
+        double loG = lightTaskbar ? 70.0 : 100.0;
+        double loB = lightTaskbar ? 195.0 : 235.0;
+        double hiR = lightTaskbar ? 55.0 : 150.0;
+        double hiG = lightTaskbar ? 150.0 : 215.0;
+        double hiB = 255.0;
+
+        double fillR = lightTaskbar ? 40.0 : 60.0;
+        double fillG = lightTaskbar ? 130.0 : 135.0;
+        double fillB = lightTaskbar ? 245.0 : 255.0;
+        double glowR = lightTaskbar ? 45.0 : 80.0;
+        double glowG = lightTaskbar ? 135.0 : 155.0;
+        double glowB = lightTaskbar ? 250.0 : 255.0;
+
+        double cr = loR + (hiR - loR) * beat;
+        double cg = loG + (hiG - loG) * beat;
+        double cb = loB + (hiB - loB) * beat;
+
+        double clipStrength = ca * (0.76 + 0.24 * beat);
+        double fillAlpha = ca * (0.14 + 0.30 * beat);
+        double glowStrength = ca * beat * (lightTaskbar ? 0.28 : 0.42);
+
+        // Clipboard board interior rect (mirrors DrawClipboard)
+        int stroke = Math.Max(1, (int)Math.Round(s / 13.5));
+        int bw = Math.Max(8, (int)Math.Round(s * 0.75));
+        if ((s - bw) % 2 == 1) bw--;
+        int bx = (s - bw) / 2;
+        int by = Math.Max(stroke + 1, (int)Math.Round(s * 0.17));
+        int bh = s - by - (s <= 18 ? 0 : Math.Max(0, (int)Math.Round(s * 0.03)));
+
+        for (int y = 0; y < s; y++)
+        {
+            for (int x = 0; x < s; x++)
+            {
+                bool inBoard = (x >= bx && x < bx + bw && y >= by && y < by + bh);
+
+                // Soft 4-connected outer glow only outside the board silhouette
+                double glowCov = 0.0;
+                if (!inBoard && glowStrength > 0.02)
+                {
+                    int maxA = 0;
+                    if (x > 0) { int na = clipBmp.GetPixel(x - 1, y).A; if (na > maxA) maxA = na; }
+                    if (x + 1 < s) { int na = clipBmp.GetPixel(x + 1, y).A; if (na > maxA) maxA = na; }
+                    if (y > 0) { int na = clipBmp.GetPixel(x, y - 1).A; if (na > maxA) maxA = na; }
+                    if (y + 1 < s) { int na = clipBmp.GetPixel(x, y + 1).A; if (na > maxA) maxA = na; }
+                    glowCov = (maxA / 255.0) * glowStrength;
+                }
+
+                double r = 0.0, g = 0.0, b = 0.0, a = 0.0;
+                if (glowCov > 0.0)
+                {
+                    r = glowR * glowCov;
+                    g = glowG * glowCov;
+                    b = glowB * glowCov;
+                    a = glowCov;
+                }
+
+                if (fillAlpha > 0.0 && inBoard)
+                {
+                    double inv = 1.0 - fillAlpha;
+                    r = fillR * fillAlpha + r * inv;
+                    g = fillG * fillAlpha + g * inv;
+                    b = fillB * fillAlpha + b * inv;
+                    a = fillAlpha + a * inv;
+                }
+
+                double cA = (clipBmp.GetPixel(x, y).A / 255.0) * clipStrength;
+                double lA = (labelBmp.GetPixel(x, y).A / 255.0) * la;
+
+                if (cA > 0.0 && lA > 0.0)
+                {
+                    double totA = Math.Min(1.0, cA + lA);
+                    double clW = cA / (cA + lA);
+                    double fgW = lA / (cA + lA);
+                    double mr = cr * clW + fg.R * fgW;
+                    double mg = cg * clW + fg.G * fgW;
+                    double mb = cb * clW + fg.B * fgW;
+                    double inv = 1.0 - totA;
+                    r = mr * totA + r * inv;
+                    g = mg * totA + g * inv;
+                    b = mb * totA + b * inv;
+                    a = totA + a * inv;
+                }
+                else if (cA > 0.0)
+                {
+                    double inv = 1.0 - cA;
+                    r = cr * cA + r * inv;
+                    g = cg * cA + g * inv;
+                    b = cb * cA + b * inv;
+                    a = cA + a * inv;
+                }
+                else if (lA > 0.0)
+                {
+                    double inv = 1.0 - lA;
+                    r = fg.R * lA + r * inv;
+                    g = fg.G * lA + g * inv;
+                    b = fg.B * lA + b * inv;
+                    a = lA + a * inv;
+                }
+
+                if (a > 0.004)
+                {
+                    int rr = (int)Math.Min(255.0, Math.Max(0.0, Math.Round(r / a)));
+                    int gg = (int)Math.Min(255.0, Math.Max(0.0, Math.Round(g / a)));
+                    int bb = (int)Math.Min(255.0, Math.Max(0.0, Math.Round(b / a)));
+                    int aa = (int)Math.Min(255.0, Math.Max(0.0, Math.Round(a * 255.0)));
+                    outBmp.SetPixel(x, y, Color.FromArgb(aa, rr, gg, bb));
+                }
+                else
+                {
+                    outBmp.SetPixel(x, y, Color.Transparent);
+                }
+            }
+        }
+    }
+
+    // Pre-rendered animation frames: index 0 = resting "2FA", indices 1..animFrames = pulsing blue clipboard fading back to "2FA".
+    public static Icon[] TrayIconFrames(bool lightTaskbar, int animFrames, double holdFrac)
     {
         int s = SystemInformation.SmallIconSize.Width;
         if (s < 16) s = 16;
         Color fg = lightTaskbar ? Color.FromArgb(24, 24, 24) : Color.White;
-        Icon[] frames = new Icon[steps + 1];
+        Icon[] frames = new Icon[animFrames + 1];
         using (Bitmap labelBmp = new Bitmap(s, s))
         using (Bitmap clipBmp = new Bitmap(s, s))
         using (Bitmap outBmp = new Bitmap(s, s))
@@ -2159,23 +2295,13 @@ static class Art
                 g.Clear(Color.Transparent);
                 DrawLabel(g, new Rectangle(0, 0, s, s), fg);
             }
-            DrawClipboard(clipBmp, new Rectangle(0, 0, s, s), fg);
+            DrawClipboard(clipBmp, new Rectangle(0, 0, s, s), Color.White);
+            frames[0] = IconFromBitmap(labelBmp);
 
-            for (int step = 0; step <= steps; step++)
+            for (int step = 1; step <= animFrames; step++)
             {
-                if (step == 0) { frames[step] = IconFromBitmap(labelBmp); continue; }
-                if (step == steps) { frames[step] = IconFromBitmap(clipBmp); continue; }
-                double ca = (double)step / steps;
-                double la = 1.0 - ca;
-                for (int y = 0; y < s; y++)
-                {
-                    for (int x = 0; x < s; x++)
-                    {
-                        int a = (int)Math.Round(clipBmp.GetPixel(x, y).A * ca + labelBmp.GetPixel(x, y).A * la);
-                        if (a > 255) a = 255;
-                        outBmp.SetPixel(x, y, a > 0 ? Color.FromArgb(a, fg.R, fg.G, fg.B) : Color.Transparent);
-                    }
-                }
+                double t = (double)(step - 1) / animFrames;
+                RenderPulsingClipboardFrame(labelBmp, clipBmp, outBmp, s, lightTaskbar, t, holdFrac);
                 frames[step] = IconFromBitmap(outBmp);
             }
         }
@@ -6122,9 +6248,9 @@ class TrayApp : ApplicationContext
     readonly HotKeyManager hotKey;
     readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer copyIconTimer = new System.Windows.Forms.Timer();
-    const double CopyIconDurationSec = 2.0;
-    const double CopyIconHoldFrac = 0.32;
-    const int CopyIconSteps = 16;
+    const double CopyIconDurationSec = 3.0;
+    const double CopyIconHoldFrac = 0.35;
+    const int CopyIconFrames = 48;
     Icon[] trayFadeIcons;
     DateTime copyAnimStart = DateTime.MinValue;
     int lastCopyFrame = -1;
@@ -6173,7 +6299,7 @@ class TrayApp : ApplicationContext
         hotKey.Apply(ShortcutSpec.Parse(Settings.Shortcut));
 
         lightTaskbar = Art.TaskbarIsLight();
-        trayFadeIcons = Art.TrayIconFrames(lightTaskbar, CopyIconSteps);
+        trayFadeIcons = Art.TrayIconFrames(lightTaskbar, CopyIconFrames, CopyIconHoldFrac);
         tray.Icon = trayFadeIcons[0];
         copyIconTimer.Interval = 50;
         copyIconTimer.Tick += OnCopyIconTick;
@@ -6269,10 +6395,10 @@ class TrayApp : ApplicationContext
 
     void ShowCopiedFeedback(string accountName)
     {
-        if (trayFadeIcons == null || trayFadeIcons.Length == 0) return;
+        if (trayFadeIcons == null || trayFadeIcons.Length < 2) return;
         copyAnimStart = DateTime.UtcNow;
-        lastCopyFrame = CopyIconSteps;
-        tray.Icon = trayFadeIcons[CopyIconSteps];
+        lastCopyFrame = 1;
+        tray.Icon = trayFadeIcons[1];
         string text = "Copied " + accountName;
         tray.Text = text.Length <= 63 ? text : text.Substring(0, 63);
         copyIconTimer.Stop();
@@ -6281,7 +6407,7 @@ class TrayApp : ApplicationContext
 
     void OnCopyIconTick(object sender, EventArgs e)
     {
-        if (trayFadeIcons == null || trayFadeIcons.Length == 0)
+        if (trayFadeIcons == null || trayFadeIcons.Length < 2)
         {
             copyIconTimer.Stop();
             return;
@@ -6295,22 +6421,9 @@ class TrayApp : ApplicationContext
             UpdateShortcutLabels();
             return;
         }
-        double clipAlpha;
-        if (t <= CopyIconHoldFrac)
-        {
-            clipAlpha = 1.0;
-        }
-        else
-        {
-            double p = (t - CopyIconHoldFrac) / (1.0 - CopyIconHoldFrac);
-            if (p < 0.0) p = 0.0;
-            if (p > 1.0) p = 1.0;
-            double smooth = p * p * (3.0 - 2.0 * p);
-            clipAlpha = 1.0 - smooth;
-        }
-        int idx = (int)Math.Round(clipAlpha * CopyIconSteps);
-        if (idx < 0) idx = 0;
-        if (idx > CopyIconSteps) idx = CopyIconSteps;
+        int idx = 1 + (int)(t * CopyIconFrames);
+        if (idx < 1) idx = 1;
+        if (idx > CopyIconFrames) idx = CopyIconFrames;
         if (idx != lastCopyFrame)
         {
             lastCopyFrame = idx;
@@ -6533,7 +6646,7 @@ class TrayApp : ApplicationContext
         if (light == lightTaskbar) return;
         lightTaskbar = light;
         Icon[] oldFrames = trayFadeIcons;
-        trayFadeIcons = Art.TrayIconFrames(light, CopyIconSteps);
+        trayFadeIcons = Art.TrayIconFrames(light, CopyIconFrames, CopyIconHoldFrac);
         tray.Icon = (lastCopyFrame >= 0 && lastCopyFrame < trayFadeIcons.Length)
             ? trayFadeIcons[lastCopyFrame]
             : trayFadeIcons[0];
