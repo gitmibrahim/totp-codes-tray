@@ -9,6 +9,11 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-25
+
+### Added
+- pulse clipboard tray icon in blue for 3s on copy
+
 ## [1.5.0] - 2026-12-24
 
 ### Added
