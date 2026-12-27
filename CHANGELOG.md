@@ -9,6 +9,11 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-27
+
+### Fixed
+- align delete icon hit-test with allocated width and stop double-click propagation
+
 ## [1.8.1] - 2026-12-27
 
 ### Fixed
