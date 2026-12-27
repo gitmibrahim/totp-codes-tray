@@ -365,30 +365,32 @@ final class CodeListView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
-    private func maxScroll() -> CGFloat {
-        max(0, CGFloat(accountsProvider().count) * Self.rowH - bounds.height)
+    private func maxScroll(viewportHeight: CGFloat? = nil) -> CGFloat {
+        let h = viewportHeight ?? bounds.height
+        return max(0, CGFloat(accountsProvider().count) * Self.rowH - h)
     }
 
-    private func clampScroll() {
-        let m = maxScroll()
+    private func clampScroll(viewportHeight: CGFloat? = nil) {
+        let m = maxScroll(viewportHeight: viewportHeight)
         if scrollOffset < 0 { scrollOffset = 0 }
         else if scrollOffset > m { scrollOffset = m }
     }
 
-    private func ensureVisible(_ idx: Int) {
+    private func ensureVisible(_ idx: Int, viewportHeight: CGFloat? = nil) {
         let accs = accountsProvider()
         guard idx >= 0, idx < accs.count else { return }
+        let h = viewportHeight ?? bounds.height
         let top = CGFloat(idx) * Self.rowH
         let bottom = top + Self.rowH
         if top < scrollOffset {
             scrollOffset = top
-        } else if bounds.height > 0 && bottom > scrollOffset + bounds.height {
-            scrollOffset = bottom - bounds.height
+        } else if h > 0 && bottom > scrollOffset + h {
+            scrollOffset = bottom - h
         }
-        clampScroll()
+        clampScroll(viewportHeight: viewportHeight)
     }
 
-    func selectRow(_ idx: Int) {
+    func selectRow(_ idx: Int, viewportHeight: CGFloat? = nil) {
         let accs = accountsProvider()
         if accs.isEmpty {
             selected = -1
@@ -398,7 +400,7 @@ final class CodeListView: NSView {
         }
         let clamped = max(0, min(accs.count - 1, idx))
         selected = clamped
-        ensureVisible(clamped)
+        ensureVisible(clamped, viewportHeight: viewportHeight)
         needsDisplay = true
     }
 
@@ -1378,16 +1380,13 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         if accs.isEmpty {
             listView.selectRow(-1)
         } else {
-            listView.selectRow(min(idx, accs.count - 1))
+            let targetListH = max(0, naturalContentH() - CountdownStripView.stripH)
+            listView.selectRow(min(idx, accs.count - 1), viewportHeight: targetListH)
         }
         updateUndoUI()
         startHeightAnimation(from: prevContentH)
         listView.needsDisplay = true
-        if accs.isEmpty {
-            panel.makeFirstResponder(tbKey)
-        } else {
-            panel.makeFirstResponder(listView)
-        }
+        panel.makeFirstResponder(btnUndo)
     }
 
     private func undoDelete() {
@@ -1414,7 +1413,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         if accs.count == 1 {
             countdownView.reset()
         }
-        listView.selectRow(insertAt)
+        let targetListH = max(0, naturalContentH() - (accs.isEmpty ? 0 : CountdownStripView.stripH))
+        listView.selectRow(insertAt, viewportHeight: targetListH)
         panel.makeFirstResponder(listView)
         showingRestoredStatus = true
         restoredStatusUntil = ProcessInfo.processInfo.systemUptime + Self.restoredDuration
@@ -1515,7 +1515,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         if accs.count == 1 {
             countdownView.reset()
         }
-        listView.selectRow(accs.count - 1)
+        let targetListH = max(0, naturalContentH() - (accs.isEmpty ? 0 : CountdownStripView.stripH))
+        listView.selectRow(accs.count - 1, viewportHeight: targetListH)
         panel.makeFirstResponder(listView)
         setStatus("Added \(name)", color: pal.green)
         startHeightAnimation(from: prevContentH)

@@ -2690,30 +2690,40 @@ class CodeList : Panel
     public CodeList()
     {
         SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                 ControlStyles.OptimizedDoubleBuffer, true);
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         TabStop = true;
     }
 
     int MaxScroll()
     {
-        return Math.Max(0, Items.Count * RowH - Height);
+        return MaxScroll(Height);
+    }
+
+    int MaxScroll(int viewportH)
+    {
+        return Math.Max(0, Items.Count * RowH - viewportH);
     }
 
     void ClampScroll()
     {
-        int max = MaxScroll();
+        ClampScroll(Height);
+    }
+
+    void ClampScroll(int viewportH)
+    {
+        int max = MaxScroll(viewportH);
         if (scrollOffset < 0) scrollOffset = 0;
         if (scrollOffset > max) scrollOffset = max;
     }
 
-    void EnsureVisible(int index)
+    void EnsureVisible(int index, int viewportH)
     {
         if (index < 0 || index >= Items.Count) return;
         int top = index * RowH;
         int bottom = top + RowH;
         if (top < scrollOffset) scrollOffset = top;
-        else if (bottom > scrollOffset + Height) scrollOffset = bottom - Height;
-        ClampScroll();
+        else if (viewportH > 0 && bottom > scrollOffset + viewportH) scrollOffset = bottom - viewportH;
+        ClampScroll(viewportH);
     }
 
     public static double NowSeconds()
@@ -2723,11 +2733,16 @@ class CodeList : Panel
 
     public void SelectRow(int index)
     {
+        SelectRow(index, Height);
+    }
+
+    public void SelectRow(int index, int viewportH)
+    {
         if (Items.Count == 0) { Selected = -1; scrollOffset = 0; Invalidate(); return; }
         if (index < 0) index = 0;
         if (index >= Items.Count) index = Items.Count - 1;
         Selected = index;
-        EnsureVisible(Selected);
+        EnsureVisible(Selected, viewportH);
         Invalidate();
     }
 
@@ -4019,6 +4034,8 @@ class PopupForm : Form
         {
             ClientSize = new Size(newW, newH);
         }
+        list.Invalidate();
+        footer.Invalidate();
     }
 
     void LayoutPopup()
@@ -4125,12 +4142,11 @@ class PopupForm : Form
         showingUndoStatus = true;
 
         if (accounts.Count == 0) list.SelectRow(-1);
-        else list.SelectRow(Math.Min(idx, accounts.Count - 1));
+        else list.SelectRow(Math.Min(idx, accounts.Count - 1), NaturalContentH() - 30);
         UpdateUndoUi();
         StartHeightAnimation(prevContentH);
         list.Invalidate();
-        if (accounts.Count > 0) list.Focus();
-        else tbKey.Focus();
+        btnUndo.Focus();
     }
 
     void UndoDelete()
@@ -4160,7 +4176,8 @@ class PopupForm : Form
         ClearUndoState(false);
         UpdateCodes();
         if (accounts.Count == 1) footer.ResetAnimation();
-        list.SelectRow(insertAt);
+        int targetListH = NaturalContentH() - (accounts.Count > 0 ? 30 : 0);
+        list.SelectRow(insertAt, targetListH);
         list.Focus();
         showingRestoredStatus = true;
         restoredStatusUntil = CodeList.NowSeconds() + RestoredDurationSec;
@@ -4319,7 +4336,8 @@ class PopupForm : Form
         tbKey.Clear();
         UpdateCodes();
         if (accounts.Count == 1) footer.ResetAnimation();
-        list.SelectRow(accounts.Count - 1);
+        int targetListH = NaturalContentH() - (accounts.Count > 0 ? 30 : 0);
+        list.SelectRow(accounts.Count - 1, targetListH);
         list.Focus();
         SetStatus("Added " + name, false, true);
         StartHeightAnimation(prevContentH);

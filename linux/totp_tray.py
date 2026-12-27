@@ -508,29 +508,30 @@ class CodeListArea(Gtk.DrawingArea):
     def _height(self) -> int:
         return self.get_allocated_height()
 
-    def _max_scroll(self) -> int:
-        return max(0, len(self.accounts) * self.ROW_H - self._height())
+    def _max_scroll(self, viewport_h: Optional[int] = None) -> int:
+        h = self._height() if viewport_h is None else viewport_h
+        return max(0, len(self.accounts) * self.ROW_H - h)
 
-    def _clamp_scroll(self) -> None:
-        m = self._max_scroll()
+    def _clamp_scroll(self, viewport_h: Optional[int] = None) -> None:
+        m = self._max_scroll(viewport_h)
         if self.scroll_offset < 0:
             self.scroll_offset = 0
         elif self.scroll_offset > m:
             self.scroll_offset = m
 
-    def _ensure_visible(self, idx: int) -> None:
+    def _ensure_visible(self, idx: int, viewport_h: Optional[int] = None) -> None:
         if idx < 0 or idx >= len(self.accounts):
             return
         top = idx * self.ROW_H
         bottom = top + self.ROW_H
-        h = self._height()
+        h = self._height() if viewport_h is None else viewport_h
         if top < self.scroll_offset:
             self.scroll_offset = top
         elif h > 0 and bottom > self.scroll_offset + h:
             self.scroll_offset = bottom - h
-        self._clamp_scroll()
+        self._clamp_scroll(viewport_h)
 
-    def select_row(self, idx: int) -> None:
+    def select_row(self, idx: int, viewport_h: Optional[int] = None) -> None:
         if not self.accounts:
             self.selected = -1
             self.scroll_offset = 0
@@ -538,7 +539,7 @@ class CodeListArea(Gtk.DrawingArea):
             return
         idx = max(0, min(len(self.accounts) - 1, idx))
         self.selected = idx
-        self._ensure_visible(idx)
+        self._ensure_visible(idx, viewport_h)
         self.queue_draw()
 
     def activate_selected(self) -> None:
@@ -1442,6 +1443,7 @@ class PopupWindow(Gtk.Window):
         self.resize(total_w, total_h)
         if self.get_visible():
             self.move(wa.x + wa.width - total_w - 8, wa.y + wa.height - total_h - 8)
+        self.code_list.queue_draw()
 
     def _stop_height_anim(self) -> None:
         if self._height_anim_id != 0:
@@ -1556,14 +1558,12 @@ class PopupWindow(Gtk.Window):
         if not self.accounts:
             self.code_list.select_row(-1)
         else:
-            self.code_list.select_row(min(idx, len(self.accounts) - 1))
+            target_list_h = max(0, self._natural_content_h() - CountdownStrip.STRIP_H)
+            self.code_list.select_row(min(idx, len(self.accounts) - 1), target_list_h)
         self._update_undo_ui()
         self._start_height_anim(prev_content_h)
         self.code_list.queue_draw()
-        if self.accounts:
-            self.code_list.grab_focus()
-        else:
-            self.tb_key.grab_focus()
+        self.btn_undo.grab_focus()
 
     def _undo_delete(self) -> None:
         if self._pending_undo is None:
@@ -1590,7 +1590,8 @@ class PopupWindow(Gtk.Window):
         self._update_codes()
         if len(self.accounts) == 1:
             self.countdown.reset()
-        self.code_list.select_row(insert_at)
+        target_list_h = max(0, self._natural_content_h() - (CountdownStrip.STRIP_H if self.accounts else 0))
+        self.code_list.select_row(insert_at, target_list_h)
         self.code_list.grab_focus()
         self._showing_restored_status = True
         self._restored_until = time.monotonic() + self.RESTORED_DURATION
@@ -1662,7 +1663,8 @@ class PopupWindow(Gtk.Window):
         self._update_codes()
         if len(self.accounts) == 1:
             self.countdown.reset()
-        self.code_list.select_row(len(self.accounts) - 1)
+        target_list_h = max(0, self._natural_content_h() - (CountdownStrip.STRIP_H if self.accounts else 0))
+        self.code_list.select_row(len(self.accounts) - 1, target_list_h)
         self.code_list.grab_focus()
         self._set_status(f"Added {name}", "totp-ok")
         self._start_height_anim(prev_content_h)
