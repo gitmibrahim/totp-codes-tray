@@ -4664,6 +4664,13 @@ class PopupForm : Form
                     CopyAndClose(accounts[list.Selected]);
                 return true;
             }
+            if (keyData == Keys.Delete)
+            {
+                ResetTypeAhead();
+                if (list.Selected >= 0 && list.Selected < accounts.Count)
+                    DeleteAccount(accounts[list.Selected]);
+                return true;
+            }
         }
         else if (inInput)
         {

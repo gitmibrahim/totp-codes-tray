@@ -1232,6 +1232,14 @@ class PopupWindow(Gtk.Window):
         self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
         self.set_icon(make_badge_pixbuf(64))
         self.get_style_context().add_class("totp-popup")
+        geom = Gdk.Geometry()
+        geom.min_width = CodeListArea.ROW_W + 2
+        geom.max_width = CodeListArea.ROW_W + 2
+        geom.min_height = 1
+        geom.max_height = 10000
+        self.set_geometry_hints(
+            None, geom, Gdk.WindowHints.MIN_SIZE | Gdk.WindowHints.MAX_SIZE
+        )
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         outer.set_margin_top(1)
@@ -1243,7 +1251,7 @@ class PopupWindow(Gtk.Window):
         # Persistent top header bar: right-aligned Import & Export, with Update prepended to their left
         self.header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.header.get_style_context().add_class("totp-header")
-        self.header.set_size_request(-1, self.HEADER_H)
+        self.header.set_size_request(CodeListArea.ROW_W, self.HEADER_H)
 
         self.btn_export, self._da_export = _make_header_action_button(
             lambda: self.pal,
@@ -1300,6 +1308,7 @@ class PopupWindow(Gtk.Window):
 
         self.footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.footer.get_style_context().add_class("totp-footer")
+        self.footer.set_size_request(CodeListArea.ROW_W, -1)
         outer.pack_start(self.footer, False, False, 0)
 
         self.countdown = CountdownStrip()
@@ -1315,7 +1324,11 @@ class PopupWindow(Gtk.Window):
 
         self.lbl_status = Gtk.Label(label="Add account")
         self.lbl_status.set_xalign(0.0)
+        self.lbl_status.set_single_line_mode(True)
         self.lbl_status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_status.set_width_chars(1)
+        self.lbl_status.set_max_width_chars(1)
+        self.lbl_status.set_hexpand(True)
         set_status_class(self.lbl_status, "totp-muted")
         top_row.pack_start(self.lbl_status, True, True, 0)
 
@@ -1398,6 +1411,9 @@ class PopupWindow(Gtk.Window):
             self.lbl_status.set_opacity(1.0)
             self._last_status_opacity = 1.0
         self.lbl_status.set_text(text)
+        self.lbl_status.set_tooltip_text(
+            text if text.startswith(("Deleted ", "Restored ", "Added ", "'")) else None
+        )
         set_status_class(self.lbl_status, kind)
 
     def _clear_restored_status(self) -> None:
@@ -1921,6 +1937,11 @@ class PopupWindow(Gtk.Window):
                 | Gdk.ModifierType.SUPER_MASK
                 | Gdk.ModifierType.META_MASK
             )
+            if key in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete) and n > 0:
+                if not (event.state & disallowed_mods) and 0 <= self.code_list.selected < n:
+                    self._reset_type_ahead()
+                    self._delete_account(self.accounts[self.code_list.selected])
+                    return True
             if n > 0 and not (event.state & disallowed_mods):
                 cp = Gdk.keyval_to_unicode(key)
                 if cp >= 0x20:
@@ -3129,7 +3150,10 @@ class UpdateDialog(Gtk.Dialog):
                         self.lbl_status.set_text("Update installed. Restarting...")
                         set_status_class(self.lbl_status, "totp-ok")
                         self.response(Gtk.ResponseType.OK)
-                        Updater.restart_app(self.on_before_restart)
+                        # debian/postinst already restarts running user instances;
+                        # avoid spawning a duplicate process here.
+                        if self.on_before_restart:
+                            self.on_before_restart()
                         return False
                     self.progress.hide()
                     self.btn_close.set_label("Later")
@@ -3201,6 +3225,7 @@ class TrayApp:
         self.available_update: Optional[UpdateInfo] = None
         self._checking_update = False
         self._syncing_menu = False
+        self._quitting = False
         self._active_import: Optional[ImportDialog] = None
         self._active_camera: Optional[CameraQrDialog] = None
         self._active_export: Optional[ExportDialog] = None
@@ -3649,8 +3674,9 @@ class TrayApp:
         scanned = dlg.scanned_text
         dlg.destroy()
         self._active_camera = None
-        if res != Gtk.ResponseType.OK or not scanned:
-            self.popup.show_popup()
+        if self._quitting or res != Gtk.ResponseType.OK or not scanned:
+            if not self._quitting:
+                self.popup.show_popup()
             return
         batch = OtpImport.parse_text(scanned, self.accounts)
         if batch.ready:
@@ -3712,13 +3738,39 @@ class TrayApp:
         self._active_update = None
 
     def exit_app(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
         self._cancel_copy_icon_timer()
+        for dlg in (
+            self._active_import,
+            self._active_camera,
+            self._active_export,
+            self._active_shortcut,
+            self._active_update,
+        ):
+            if dlg is not None:
+                try:
+                    dlg.response(Gtk.ResponseType.CANCEL)
+                except Exception:
+                    pass
         if self._sni is not None:
             self._sni.dispose()
             self._sni = None
         self.hotkey.dispose()
         self.ipc.close()
-        Gtk.main_quit()
+
+        def _quit_loop() -> bool:
+            if Gtk.main_level() > 0:
+                Gtk.main_quit()
+                return Gtk.main_level() > 1
+            return False
+
+        if Gtk.main_level() > 1:
+            Gtk.main_quit()
+            GLib.idle_add(_quit_loop)
+        elif Gtk.main_level() > 0:
+            Gtk.main_quit()
 
 
 def main() -> None:
@@ -3732,7 +3784,7 @@ def main() -> None:
     if not ipc.try_acquire():
         from platform_linux import send_instance_command
 
-        send_instance_command("SHOW")
+        send_instance_command("TOGGLE" if "--toggle" in sys.argv[1:] else "SHOW")
         return
 
     app = TrayApp(_IMPORT_DIR, ipc, open_on_start=_OPEN_ON_START)

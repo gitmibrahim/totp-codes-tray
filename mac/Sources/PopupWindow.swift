@@ -1707,6 +1707,13 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             if inList && handleTypeAheadBackspace(accs: accs) {
                 return true
             }
+        case 117: // Forward Delete
+            let mods = event.modifierFlags.intersection([.command, .option, .control])
+            if inList && n > 0 && mods.isEmpty && listView.selected >= 0 && listView.selected < n {
+                resetTypeAhead()
+                deleteAccount(accs[listView.selected])
+                return true
+            }
         case 125: // Down
             if inList && n > 0 {
                 resetTypeAhead()

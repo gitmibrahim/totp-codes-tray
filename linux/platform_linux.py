@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import ctypes
 import ctypes.util
+import fcntl
 import os
 import select
 import shutil
@@ -93,8 +94,21 @@ def panel_is_light() -> bool:
 # ---------------------------------------------------------------- single instance IPC
 
 
-def send_instance_command(cmd: str = "SHOW") -> bool:
-    sock_path = Paths.runtime_socket()
+_SINGLE_INSTANCE_BUS_NAME = "io.github.gitmibrahim.TotpCodesTray"
+_SINGLE_INSTANCE_OBJ_PATH = "/io/github/gitmibrahim/TotpCodesTray"
+_SINGLE_INSTANCE_IFACE = "io.github.gitmibrahim.TotpCodesTray"
+_SINGLE_INSTANCE_XML = f"""
+<node>
+  <interface name="{_SINGLE_INSTANCE_IFACE}">
+    <method name="SendCommand">
+      <arg name="cmd" type="s" direction="in"/>
+    </method>
+  </interface>
+</node>
+"""
+
+
+def _send_socket_command(sock_path: str, cmd: str) -> bool:
     if not os.path.exists(sock_path):
         return False
     try:
@@ -108,24 +122,138 @@ def send_instance_command(cmd: str = "SHOW") -> bool:
         return False
 
 
+def _send_dbus_command(cmd: str) -> bool:
+    if cmd == "PING":
+        return False
+    try:
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            _SINGLE_INSTANCE_BUS_NAME,
+            _SINGLE_INSTANCE_OBJ_PATH,
+            _SINGLE_INSTANCE_IFACE,
+            "SendCommand",
+            GLib.Variant("(s)", (cmd,)),
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            1000,
+            None,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def send_instance_command(cmd: str = "SHOW") -> bool:
+    for sock_path in Paths.runtime_socket_candidates():
+        if _send_socket_command(sock_path, cmd):
+            return True
+    return _send_dbus_command(cmd)
+
+
 class SingleInstanceServer:
-    """Listens on a Unix socket so second launches or --toggle signal the running app."""
+    """Enforces a single instance per desktop session via D-Bus, flock, and Unix socket."""
 
     def __init__(self, on_command: Callable[[str], None]):
         self._on_command = on_command
         self._path = Paths.runtime_socket()
+        self._lock_path = Paths.runtime_lock()
+        self._lock_fd: Optional[int] = None
         self._sock: Optional[socket.socket] = None
+        self._bus = None
+        self._dbus_reg_id = 0
+        self._dbus_owned = False
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
+    def _try_acquire_dbus(self) -> Optional[bool]:
+        """Return True if acquired, False if already owned elsewhere, None if D-Bus unavailable."""
+        try:
+            from gi.repository import Gio, GLib
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            # DBUS_NAME_FLAG_DO_NOT_QUEUE = 0x4
+            res = bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "RequestName",
+                GLib.Variant("(su)", (_SINGLE_INSTANCE_BUS_NAME, 0x4)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            ).unpack()[0]
+            # 1 = PRIMARY_OWNER, 4 = ALREADY_OWNER, 3 = EXISTS
+            if res not in (1, 4):
+                return False
+            self._bus = bus
+            self._dbus_owned = True
+            info = Gio.DBusNodeInfo.new_for_xml(_SINGLE_INSTANCE_XML).interfaces[0]
+            self._dbus_reg_id = bus.register_object(
+                _SINGLE_INSTANCE_OBJ_PATH,
+                info,
+                self._dbus_method_call,
+                None,
+                None,
+            )
+            return True
+        except Exception:
+            return None
+
+    def _dbus_method_call(
+        self, _conn, _sender, _path, _iface, method_name, parameters, invocation
+    ) -> None:
+        try:
+            if method_name == "SendCommand":
+                (cmd,) = parameters.unpack()
+                clean = str(cmd or "").strip().upper()
+                if clean in ("SHOW", "TOGGLE"):
+                    self._on_command(clean)
+            invocation.return_value(None)
+        except Exception as exc:
+            invocation.return_dbus_error(f"{_SINGLE_INSTANCE_IFACE}.Error", str(exc))
+
+    def _try_acquire_flock(self) -> bool:
+        lock_dir = os.path.dirname(self._lock_path)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        old_umask = os.umask(0o077)
+        fd: Optional[int] = None
+        try:
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._lock_fd = fd
+            return True
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return False
+        finally:
+            os.umask(old_umask)
+
     def try_acquire(self) -> bool:
-        # Remove stale socket if nobody answers
+        dbus_res = self._try_acquire_dbus()
+        if dbus_res is False:
+            return False
+
+        if not self._try_acquire_flock():
+            self.close()
+            return False
+
+        # We now hold the exclusive flock (and D-Bus name if available),
+        # so any existing socket file is guaranteed stale and safe to remove.
         if os.path.exists(self._path):
-            if send_instance_command("PING"):
+            if _send_socket_command(self._path, "PING"):
+                self.close()
                 return False
             try:
                 os.remove(self._path)
             except OSError:
+                self.close()
                 return False
 
         sock_dir = os.path.dirname(self._path)
@@ -140,6 +268,7 @@ class SingleInstanceServer:
             sock.setblocking(False)
         except OSError:
             sock.close()
+            self.close()
             return False
         finally:
             os.umask(old_umask)
@@ -175,11 +304,43 @@ class SingleInstanceServer:
             except OSError:
                 pass
             self._sock = None
-        try:
-            if os.path.exists(self._path):
-                os.remove(self._path)
-        except OSError:
-            pass
+            try:
+                if os.path.exists(self._path):
+                    os.remove(self._path)
+            except OSError:
+                pass
+        if self._bus is not None:
+            if self._dbus_reg_id:
+                try:
+                    self._bus.unregister_object(self._dbus_reg_id)
+                except Exception:
+                    pass
+                self._dbus_reg_id = 0
+            if self._dbus_owned:
+                try:
+                    from gi.repository import Gio, GLib
+
+                    self._bus.call_sync(
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "ReleaseName",
+                        GLib.Variant("(s)", (_SINGLE_INSTANCE_BUS_NAME,)),
+                        GLib.VariantType("(u)"),
+                        Gio.DBusCallFlags.NONE,
+                        500,
+                        None,
+                    )
+                except Exception:
+                    pass
+                self._dbus_owned = False
+            self._bus = None
+        if self._lock_fd is not None:
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
 
 
 # ---------------------------------------------------------------- X11 focus + global hotkey (ctypes)
@@ -1059,6 +1220,9 @@ class StatusNotifierTray:
         self._watch_id = 0
         self._sni_reg_id = 0
         self._menu_reg_id = 0
+        self._name_owned = False
+        self._watcher_owner: Optional[str] = None
+        self._registered_watcher_owner: Optional[str] = None
         self.last_activation_token: str = ""
 
     def start(self) -> bool:
@@ -1103,20 +1267,44 @@ class StatusNotifierTray:
                 bus,
                 self._bus_name,
                 Gio.BusNameOwnerFlags.NONE,
-                lambda _c, _n: self._register_with_watcher(),
-                None,
+                self._on_name_acquired,
+                self._on_name_lost,
             )
             self._watch_id = Gio.bus_watch_name_on_connection(
                 bus,
                 self.WATCHER_NAME,
                 Gio.BusNameWatcherFlags.NONE,
-                lambda _c, _n, _o: self._register_with_watcher(),
-                None,
+                self._on_watcher_appeared,
+                self._on_watcher_vanished,
             )
             return True
         except Exception:
             self.dispose()
             return False
+
+    def _on_name_acquired(self, _conn, _name) -> None:
+        self._name_owned = True
+        self._maybe_register_with_watcher()
+
+    def _on_name_lost(self, _conn, _name) -> None:
+        self._name_owned = False
+        self._registered_watcher_owner = None
+
+    def _on_watcher_appeared(self, _conn, _name, name_owner: str) -> None:
+        self._watcher_owner = name_owner or ""
+        self._maybe_register_with_watcher()
+
+    def _on_watcher_vanished(self, _conn, _name) -> None:
+        self._watcher_owner = None
+        self._registered_watcher_owner = None
+
+    def _maybe_register_with_watcher(self) -> None:
+        if not self._name_owned or not self._watcher_owner:
+            return
+        if self._registered_watcher_owner == self._watcher_owner:
+            return
+        self._registered_watcher_owner = self._watcher_owner
+        self._register_with_watcher()
 
     def _register_with_watcher(self) -> None:
         if self._bus is None:
@@ -1394,6 +1582,9 @@ class StatusNotifierTray:
     def dispose(self) -> None:
         from gi.repository import Gio
 
+        self._name_owned = False
+        self._watcher_owner = None
+        self._registered_watcher_owner = None
         if self._watch_id:
             try:
                 Gio.bus_unwatch_name(self._watch_id)

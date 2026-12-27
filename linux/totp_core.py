@@ -88,12 +88,49 @@ class Paths:
         return os.path.join(Paths.autostart_dir(), APP_ID + ".desktop")
 
     @staticmethod
-    def runtime_socket() -> str:
+    def _preferred_runtime_dir() -> str:
         rt = os.environ.get("XDG_RUNTIME_DIR")
         if rt and os.path.isdir(rt):
-            return os.path.join(rt, APP_ID + ".sock")
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        return os.path.join(tempfile.gettempdir(), f"{APP_ID}-{uid}.sock")
+            return rt
+        if hasattr(os, "getuid"):
+            uid = os.getuid()
+            run_user = f"/run/user/{uid}"
+            try:
+                if os.path.isdir(run_user) and os.stat(run_user).st_uid == uid:
+                    return run_user
+            except OSError:
+                pass
+        return tempfile.gettempdir()
+
+    @staticmethod
+    def _runtime_name(ext: str) -> str:
+        rt = Paths._preferred_runtime_dir()
+        if rt == tempfile.gettempdir() and hasattr(os, "getuid"):
+            return os.path.join(rt, f"{APP_ID}-{os.getuid()}.{ext}")
+        return os.path.join(rt, f"{APP_ID}.{ext}")
+
+    @staticmethod
+    def runtime_socket() -> str:
+        return Paths._runtime_name("sock")
+
+    @staticmethod
+    def runtime_lock() -> str:
+        return Paths._runtime_name("lock")
+
+    @staticmethod
+    def runtime_socket_candidates() -> List[str]:
+        paths: List[str] = []
+        primary = Paths.runtime_socket()
+        paths.append(primary)
+        if hasattr(os, "getuid"):
+            uid = os.getuid()
+            run_sock = os.path.join(f"/run/user/{uid}", f"{APP_ID}.sock")
+            if run_sock not in paths and os.path.isdir(f"/run/user/{uid}"):
+                paths.append(run_sock)
+            tmp_sock = os.path.join(tempfile.gettempdir(), f"{APP_ID}-{uid}.sock")
+            if tmp_sock not in paths:
+                paths.append(tmp_sock)
+        return paths
 
     @staticmethod
     def legacy_dir() -> str:
@@ -1710,6 +1747,8 @@ class Updater:
 
     @staticmethod
     def restart_app(exit_cb: Optional[Callable[[], None]] = None) -> None:
+        if exit_cb:
+            exit_cb()
         script = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "totp_tray.py")
         )
@@ -1720,5 +1759,3 @@ class Updater:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        if exit_cb:
-            exit_cb()

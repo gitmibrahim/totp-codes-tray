@@ -51,7 +51,9 @@ for name in os.listdir("/proc"):
             continue
         matched = False
         first_base = os.path.basename(args[0])
-        if args[0] == TARGET_BIN or args[0] == TARGET_SCRIPT:
+        if args[0] == TARGET_BIN or args[0] == TARGET_SCRIPT or (
+            args[0].startswith("/") and os.path.realpath(args[0]) == TARGET_SCRIPT
+        ):
             matched = True
         elif first_base.startswith("python"):
             # Skip interpreter flags to find the executed script path.
@@ -124,6 +126,9 @@ for uid, (pids, env) in targets.items():
         env.setdefault("USER", pw.pw_name)
         env.setdefault("LOGNAME", pw.pw_name)
         env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        run_user = f"/run/user/{uid}"
+        if not env.get("XDG_RUNTIME_DIR") and os.path.isdir(run_user):
+            env["XDG_RUNTIME_DIR"] = run_user
 
         popen_kwargs = {
             "env": env,
