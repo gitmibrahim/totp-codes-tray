@@ -807,6 +807,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private static let undoDuration: TimeInterval = 10.0
     private static let restoredDuration: TimeInterval = 3.0
     private static let restoredFade: TimeInterval = 0.8
+    private static let heightAnimSec: TimeInterval = 0.22
     private static let undoBtnW: CGFloat = 56
     private static let undoBtnH: CGFloat = 24
     private static let undoGap: CGFloat = 6
@@ -819,7 +820,10 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private var showingUndoStatus = false
     private var showingRestoredStatus = false
     private var restoredStatusUntil: TimeInterval = 0
-    private var lockedContentH: CGFloat = 0
+    private var heightAnimTimer: Timer?
+    private var heightAnimStart: TimeInterval = 0
+    private var heightAnimFrom: CGFloat = 0
+    private var heightAnimTo: CGFloat = 0
     private let rootView = FlippedView()
     private let headerView = FlippedView()
     private let headerDivider = FlippedView()
@@ -1010,25 +1014,47 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         layoutPopup()
     }
 
-    private func layoutPopup() {
+    private func naturalContentH() -> CGFloat {
+        let accs = accountsProvider()
+        let hasAcc = !accs.isEmpty
+        let screenH = (NSScreen.main?.visibleFrame.height ?? 800)
+        let topOff: CGFloat = hasAcc ? CountdownStripView.stripH : 0
+        let footerH = Self.footerBaseH + topOff
+        let rawListH = hasAcc ? CGFloat(accs.count) * CodeListView.rowH : Self.emptyH
+        let maxListH = max(CodeListView.rowH * 2, screenH - footerH - Self.headerH - 28)
+        return min(rawListH, maxListH) + topOff
+    }
+
+    private func applyContentHeight(_ contentH: CGFloat, reposition: Bool) {
         let accs = accountsProvider()
         let hasAcc = !accs.isEmpty
         countdownView.isHidden = !hasAcc
 
         let w = CodeListView.rowW
-        let screenH = (NSScreen.main?.visibleFrame.height ?? 800)
         let topOff: CGFloat = hasAcc ? CountdownStripView.stripH : 0
+        let listH = max(0, contentH - topOff)
         let footerH = Self.footerBaseH + topOff
-        var rawListH = hasAcc ? CGFloat(accs.count) * CodeListView.rowH : Self.emptyH
-        if lockedContentH > 0 {
-            rawListH = max(rawListH, lockedContentH - topOff)
-        }
-        let maxListH = max(CodeListView.rowH * 2, screenH - footerH - Self.headerH - 28)
-        let listH = min(rawListH, maxListH)
 
         let totalW = w + 2
         let totalH = Self.headerH + listH + footerH + 2
-        panel.setContentSize(NSSize(width: totalW, height: totalH))
+        if reposition {
+            let size = NSSize(width: totalW, height: totalH)
+            if let btn = lastAnchorButton, let btnWin = btn.window {
+                let btnFrame = btnWin.convertToScreen(btn.convert(btn.bounds, to: nil))
+                let screen = btnWin.screen ?? NSScreen.main ?? NSScreen.screens.first
+                var x = btnFrame.maxX - size.width
+                var y = btnFrame.minY - size.height - 4
+                if let vf = screen?.visibleFrame {
+                    x = max(vf.minX + 6, min(x, vf.maxX - size.width - 6))
+                    y = max(vf.minY + 6, min(y, vf.maxY - size.height - 6))
+                }
+                panel.setFrame(NSRect(x: x, y: y, width: totalW, height: totalH), display: true)
+            } else {
+                panel.setContentSize(size)
+            }
+        } else {
+            panel.setContentSize(NSSize(width: totalW, height: totalH))
+        }
         rootView.frame = NSRect(x: 0, y: 0, width: totalW, height: totalH)
 
         headerView.frame = NSRect(x: 1, y: 1, width: w, height: Self.headerH)
@@ -1044,11 +1070,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         let fy = 1 + Self.headerH + listH
         footerView.frame = NSRect(x: 1, y: fy, width: w, height: footerH)
 
-        var y: CGFloat = 0
         if hasAcc {
             footerDivider.isHidden = true
             countdownView.frame = NSRect(x: 0, y: 0, width: w, height: CountdownStripView.stripH)
-            y = CountdownStripView.stripH
         } else {
             footerDivider.isHidden = false
             footerDivider.frame = NSRect(x: 0, y: 0, width: w, height: 1)
@@ -1056,7 +1080,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
         layoutStatusRow()
 
-        let addY = y + 38
+        let addY = topOff + 38
         tbName.frame = NSRect(x: 10, y: addY, width: 84, height: 26)
         tbKey.frame = NSRect(x: 100, y: addY, width: w - 166, height: 26)
         btnAdd.frame = NSRect(x: w - 58, y: addY, width: 48, height: 26)
@@ -1068,6 +1092,49 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         footerView.needsDisplay = true
         footerDivider.needsDisplay = true
         countdownView.needsDisplay = true
+    }
+
+    private func layoutPopup() {
+        stopHeightAnimation()
+        applyContentHeight(naturalContentH(), reposition: false)
+    }
+
+    private func stopHeightAnimation() {
+        heightAnimTimer?.invalidate()
+        heightAnimTimer = nil
+    }
+
+    private func startHeightAnimation(from fromContentH: CGFloat) {
+        let target = naturalContentH()
+        stopHeightAnimation()
+        if !panel.isVisible || abs(target - fromContentH) < 1 {
+            applyContentHeight(target, reposition: panel.isVisible)
+            return
+        }
+        heightAnimFrom = fromContentH
+        heightAnimTo = target
+        heightAnimStart = ProcessInfo.processInfo.systemUptime
+        heightAnimTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
+            self?.tickHeightAnimation()
+        }
+    }
+
+    private func tickHeightAnimation() {
+        guard panel.isVisible else {
+            stopHeightAnimation()
+            return
+        }
+        let p = (ProcessInfo.processInfo.systemUptime - heightAnimStart) / Self.heightAnimSec
+        if p >= 1.0 {
+            stopHeightAnimation()
+            applyContentHeight(heightAnimTo, reposition: true)
+            return
+        }
+        let clamped = max(0.0, p)
+        let inv = 1.0 - clamped
+        let eased = CGFloat(1.0 - inv * inv * inv)
+        let cur = heightAnimFrom + (heightAnimTo - heightAnimFrom) * eased
+        applyContentHeight(cur, reposition: true)
     }
 
     private func positionPopup(anchorButton: NSStatusBarButton?) {
@@ -1160,7 +1227,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
     func hide(restoreFocus: Bool = false) {
         resetTypeAhead()
-        lockedContentH = 0
+        stopHeightAnimation()
         listView.resetHover()
         timer?.invalidate()
         timer = nil
@@ -1292,9 +1359,6 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         var accs = accountsProvider()
         guard let idx = accs.firstIndex(where: { $0 === acc }) else { return }
         let prevContentH = listView.frame.height + (accs.isEmpty ? 0 : CountdownStripView.stripH)
-        if prevContentH > lockedContentH {
-            lockedContentH = prevContentH
-        }
         accs.remove(at: idx)
         do {
             try onAccountsChanged(accs)
@@ -1316,9 +1380,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         } else {
             listView.selectRow(min(idx, accs.count - 1))
         }
-        layoutPopup()
-        positionPopup(anchorButton: lastAnchorButton)
         updateUndoUI()
+        startHeightAnimation(from: prevContentH)
         listView.needsDisplay = true
         if accs.isEmpty {
             panel.makeFirstResponder(tbKey)
@@ -1336,6 +1399,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             setStatus("'\(pending.account.name)' already exists", color: pal.red)
             return
         }
+        let prevContentH = listView.frame.height + (accs.isEmpty ? 0 : CountdownStripView.stripH)
         let insertAt = max(0, min(pending.index, accs.count))
         accs.insert(pending.account, at: insertAt)
         do {
@@ -1346,8 +1410,6 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         }
         resetTypeAhead()
         clearUndoState(resetStatus: false)
-        layoutPopup()
-        positionPopup(anchorButton: lastAnchorButton)
         updateCodes()
         if accs.count == 1 {
             countdownView.reset()
@@ -1357,6 +1419,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         showingRestoredStatus = true
         restoredStatusUntil = ProcessInfo.processInfo.systemUptime + Self.restoredDuration
         setStatus("Restored \(pending.account.name)", color: pal.green)
+        startHeightAnimation(from: prevContentH)
     }
 
     private func layoutStatusRow() {
@@ -1435,6 +1498,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             setStatus("'\(name)' already exists", color: pal.red)
             return
         }
+        let prevContentH = listView.frame.height + (accs.isEmpty ? 0 : CountdownStripView.stripH)
         let newAcc = Store.make(name: name, key: key)
         accs.append(newAcc)
         do {
@@ -1447,8 +1511,6 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         clearRestoredStatus()
         tbName.stringValue = ""
         tbKey.stringValue = ""
-        layoutPopup()
-        positionPopup(anchorButton: lastAnchorButton)
         updateCodes()
         if accs.count == 1 {
             countdownView.reset()
@@ -1456,6 +1518,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         listView.selectRow(accs.count - 1)
         panel.makeFirstResponder(listView)
         setStatus("Added \(name)", color: pal.green)
+        startHeightAnimation(from: prevContentH)
     }
 
     @objc private func importClicked() {

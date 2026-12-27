@@ -1173,6 +1173,7 @@ class PopupWindow(Gtk.Window):
     UNDO_DURATION = 10.0
     RESTORED_DURATION = 3.0
     RESTORED_FADE = 0.8
+    HEIGHT_ANIM_SEC = 0.22
 
     def __init__(
         self,
@@ -1202,7 +1203,10 @@ class PopupWindow(Gtk.Window):
         self._showing_undo_status = False
         self._showing_restored_status = False
         self._restored_until = 0.0
-        self._locked_content_h = 0
+        self._height_anim_id = 0
+        self._height_anim_start = 0.0
+        self._height_anim_from = 0
+        self._height_anim_to = 0
         self._type_ahead = ""
         self._type_ahead_time = 0.0
 
@@ -1415,22 +1419,64 @@ class PopupWindow(Gtk.Window):
         wa.x, wa.y, wa.width, wa.height = 0, 0, 1280, 720
         return wa
 
-    def _layout_popup(self) -> None:
+    def _natural_content_h(self) -> int:
         has_acc = bool(self.accounts)
-        self.countdown.set_visible(has_acc)
         header_h = self.HEADER_H
         wa = self._monitor_workarea()
         top_off = CountdownStrip.STRIP_H if has_acc else 0
         footer_h = 84 + top_off
         raw_h = len(self.accounts) * CodeListArea.ROW_H if has_acc else self.EMPTY_H
-        if self._locked_content_h > 0:
-            raw_h = max(raw_h, self._locked_content_h - top_off)
         max_h = max(CodeListArea.ROW_H * 2, wa.height - footer_h - header_h - 24)
-        list_h = min(raw_h, max_h)
+        return min(raw_h, max_h) + top_off
+
+    def _apply_content_h(self, content_h: int) -> None:
+        has_acc = bool(self.accounts)
+        self.countdown.set_visible(has_acc)
+        top_off = CountdownStrip.STRIP_H if has_acc else 0
+        list_h = max(0, content_h - top_off)
+        footer_h = 84 + top_off
         self.code_list.set_size_request(CodeListArea.ROW_W, list_h)
         total_w = CodeListArea.ROW_W + 2
-        total_h = header_h + list_h + footer_h + 2
+        total_h = self.HEADER_H + list_h + footer_h + 2
+        wa = self._monitor_workarea()
         self.resize(total_w, total_h)
+        if self.get_visible():
+            self.move(wa.x + wa.width - total_w - 8, wa.y + wa.height - total_h - 8)
+
+    def _stop_height_anim(self) -> None:
+        if self._height_anim_id != 0:
+            GLib.source_remove(self._height_anim_id)
+            self._height_anim_id = 0
+
+    def _start_height_anim(self, from_content_h: int) -> None:
+        target = self._natural_content_h()
+        self._stop_height_anim()
+        if not self.get_visible() or abs(target - from_content_h) < 1:
+            self._apply_content_h(target)
+            return
+        self._height_anim_from = from_content_h
+        self._height_anim_to = target
+        self._height_anim_start = time.monotonic()
+        self._height_anim_id = GLib.timeout_add(16, self._tick_height_anim)
+
+    def _tick_height_anim(self) -> bool:
+        if not self.get_visible():
+            self._height_anim_id = 0
+            return False
+        p = (time.monotonic() - self._height_anim_start) / self.HEIGHT_ANIM_SEC
+        if p >= 1.0:
+            self._height_anim_id = 0
+            self._apply_content_h(self._height_anim_to)
+            return False
+        p = max(0.0, p)
+        eased = 1.0 - (1.0 - p) ** 3
+        cur = int(round(self._height_anim_from + (self._height_anim_to - self._height_anim_from) * eased))
+        self._apply_content_h(cur)
+        return True
+
+    def _layout_popup(self) -> None:
+        self._stop_height_anim()
+        self._apply_content_h(self._natural_content_h())
 
     def _position_popup(self) -> None:
         wa = self._monitor_workarea()
@@ -1490,8 +1536,6 @@ class PopupWindow(Gtk.Window):
         prev_content_h = self.code_list.get_allocated_height() + (
             CountdownStrip.STRIP_H if self.accounts else 0
         )
-        if prev_content_h > self._locked_content_h:
-            self._locked_content_h = prev_content_h
         self.accounts.pop(idx)
         try:
             Store.save(self.accounts)
@@ -1513,9 +1557,8 @@ class PopupWindow(Gtk.Window):
             self.code_list.select_row(-1)
         else:
             self.code_list.select_row(min(idx, len(self.accounts) - 1))
-        self._layout_popup()
-        self._position_popup()
         self._update_undo_ui()
+        self._start_height_anim(prev_content_h)
         self.code_list.queue_draw()
         if self.accounts:
             self.code_list.grab_focus()
@@ -1530,6 +1573,9 @@ class PopupWindow(Gtk.Window):
             self._clear_undo_state(False)
             self._set_status(f"'{acc.name}' already exists", "totp-err")
             return
+        prev_content_h = self.code_list.get_allocated_height() + (
+            CountdownStrip.STRIP_H if self.accounts else 0
+        )
         insert_at = max(0, min(insert_at, len(self.accounts)))
         self.accounts.insert(insert_at, acc)
         try:
@@ -1541,8 +1587,6 @@ class PopupWindow(Gtk.Window):
 
         self._reset_type_ahead()
         self._clear_undo_state(False)
-        self._layout_popup()
-        self._position_popup()
         self._update_codes()
         if len(self.accounts) == 1:
             self.countdown.reset()
@@ -1551,6 +1595,7 @@ class PopupWindow(Gtk.Window):
         self._showing_restored_status = True
         self._restored_until = time.monotonic() + self.RESTORED_DURATION
         self._set_status(f"Restored {acc.name}", "totp-ok")
+        self._start_height_anim(prev_content_h)
 
     def _apply_undo_fade(self) -> None:
         if self._pending_undo is None:
@@ -1598,6 +1643,9 @@ class PopupWindow(Gtk.Window):
             self._set_status(f"'{name}' already exists", "totp-err")
             return
 
+        prev_content_h = self.code_list.get_allocated_height() + (
+            CountdownStrip.STRIP_H if self.accounts else 0
+        )
         acc = Store.make(name, key)
         self.accounts.append(acc)
         try:
@@ -1611,14 +1659,13 @@ class PopupWindow(Gtk.Window):
         self._clear_restored_status()
         self.tb_name.set_text("")
         self.tb_key.set_text("")
-        self._layout_popup()
-        self._position_popup()
         self._update_codes()
         if len(self.accounts) == 1:
             self.countdown.reset()
         self.code_list.select_row(len(self.accounts) - 1)
         self.code_list.grab_focus()
         self._set_status(f"Added {name}", "totp-ok")
+        self._start_height_anim(prev_content_h)
 
     def set_update_available(self, version: Optional[Tuple[int, ...]]) -> None:
         if version:
@@ -1677,7 +1724,7 @@ class PopupWindow(Gtk.Window):
 
     def hide_popup(self, restore_focus: bool = False) -> None:
         self._reset_type_ahead()
-        self._locked_content_h = 0
+        self._stop_height_anim()
         self.code_list.reset_hover()
         if self._context_menu_open:
             self._row_menu.popdown()

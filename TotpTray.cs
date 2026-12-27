@@ -3572,9 +3572,13 @@ class PopupForm : Form
     int pendingUndoIndex = -1;
     double pendingUndoUntil;
     double restoredStatusUntil;
+    const double HeightAnimSec = 0.22;
     Color lastUndoBack = Color.Empty;
     Color lastUndoFore = Color.Empty;
-    int lockedContentH;
+    bool heightAnimating;
+    double heightAnimStart;
+    int heightAnimFrom;
+    int heightAnimTo;
     string typeAhead = "";
     DateTime typeAheadTime = DateTime.MinValue;
 
@@ -3744,6 +3748,7 @@ class PopupForm : Form
             CheckUndoExpired();
             TickUndoAnimation();
             TickRestoredStatus();
+            TickHeightAnimation();
             footer.TickAnimation();
         };
 
@@ -3963,18 +3968,25 @@ class PopupForm : Form
         status.ForeColor = error ? pal.Red : (ok ? pal.Green : pal.Muted);
     }
 
-    void LayoutPopup()
+    int NaturalContentH()
+    {
+        bool hasAccounts = accounts.Count > 0;
+        int headerOff = HeaderH + 1;
+        int topOff = hasAccounts ? 30 : 0;
+        int footerH = FooterH + topOff;
+        int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
+        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - headerOff - 24);
+        return Math.Min(rawH, maxH) + topOff;
+    }
+
+    void ApplyContentHeight(int contentH)
     {
         bool hasAccounts = accounts.Count > 0;
         int totalW = CodeList.RowW;
         int headerOff = HeaderH + 1;
         int topOff = hasAccounts ? 30 : 0;
         int footerH = FooterH + topOff;
-        int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
-        if (lockedContentH > 0)
-            rawH = Math.Max(rawH, lockedContentH - topOff);
-        int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - headerOff - 24);
-        int listH = Math.Min(rawH, maxH);
+        int listH = Math.Max(0, contentH - topOff);
 
         header.SetBounds(1, 1, totalW, HeaderH);
         int exportW = 74;
@@ -3995,7 +4007,63 @@ class PopupForm : Form
         tbName.SetBounds(10, 40 + topOff, 88, 24);
         tbKey.SetBounds(104, 40 + topOff, totalW - 168, 24);
         btnAdd.SetBounds(totalW - 58, 39 + topOff, 48, tbName.Height + 2);
-        ClientSize = new Size(totalW + 2, headerOff + listH + footerH + 2);
+
+        int newW = totalW + 2;
+        int newH = headerOff + listH + footerH + 2;
+        if (Visible)
+        {
+            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            SetBounds(wa.Right - newW - 8, wa.Bottom - newH - 8, newW, newH);
+        }
+        else
+        {
+            ClientSize = new Size(newW, newH);
+        }
+    }
+
+    void LayoutPopup()
+    {
+        StopHeightAnimation();
+        ApplyContentHeight(NaturalContentH());
+    }
+
+    void StartHeightAnimation(int fromContentH)
+    {
+        int target = NaturalContentH();
+        if (!Visible || Math.Abs(target - fromContentH) < 1)
+        {
+            StopHeightAnimation();
+            ApplyContentHeight(target);
+            return;
+        }
+        heightAnimFrom = fromContentH;
+        heightAnimTo = target;
+        heightAnimStart = CodeList.NowSeconds();
+        heightAnimating = true;
+        timer.Interval = 16;
+    }
+
+    void StopHeightAnimation()
+    {
+        heightAnimating = false;
+        if (timer.Interval != 45) timer.Interval = 45;
+    }
+
+    void TickHeightAnimation()
+    {
+        if (!heightAnimating) return;
+        double p = (CodeList.NowSeconds() - heightAnimStart) / HeightAnimSec;
+        if (p >= 1.0)
+        {
+            StopHeightAnimation();
+            ApplyContentHeight(heightAnimTo);
+            return;
+        }
+        if (p < 0.0) p = 0.0;
+        double inv = 1.0 - p;
+        double eased = 1.0 - inv * inv * inv;
+        int cur = (int)Math.Round(heightAnimFrom + (heightAnimTo - heightAnimFrom) * eased);
+        ApplyContentHeight(cur);
     }
 
     void UpdateCodes()
@@ -4037,7 +4105,6 @@ class PopupForm : Form
         int idx = accounts.IndexOf(a);
         if (idx < 0) return;
         int prevContentH = list.Height + (accounts.Count > 0 ? 30 : 0);
-        if (prevContentH > lockedContentH) lockedContentH = prevContentH;
         accounts.RemoveAt(idx);
         try { Store.Save(accounts); }
         catch (IOException)
@@ -4059,9 +4126,8 @@ class PopupForm : Form
 
         if (accounts.Count == 0) list.SelectRow(-1);
         else list.SelectRow(Math.Min(idx, accounts.Count - 1));
-        LayoutPopup();
-        Location = PopupLocation();
         UpdateUndoUi();
+        StartHeightAnimation(prevContentH);
         list.Invalidate();
         if (accounts.Count > 0) list.Focus();
         else tbKey.Focus();
@@ -4078,6 +4144,7 @@ class PopupForm : Form
             SetStatus("'" + a.Name + "' already exists", true, false);
             return;
         }
+        int prevContentH = list.Height + (accounts.Count > 0 ? 30 : 0);
         if (insertAt < 0) insertAt = 0;
         if (insertAt > accounts.Count) insertAt = accounts.Count;
         accounts.Insert(insertAt, a);
@@ -4091,8 +4158,6 @@ class PopupForm : Form
 
         ResetTypeAhead();
         ClearUndoState(false);
-        LayoutPopup();
-        Location = PopupLocation();
         UpdateCodes();
         if (accounts.Count == 1) footer.ResetAnimation();
         list.SelectRow(insertAt);
@@ -4100,6 +4165,7 @@ class PopupForm : Form
         showingRestoredStatus = true;
         restoredStatusUntil = CodeList.NowSeconds() + RestoredDurationSec;
         SetStatus("Restored " + a.Name, false, true);
+        StartHeightAnimation(prevContentH);
     }
 
     static Color BlendColor(Color from, Color to, float t)
@@ -4241,6 +4307,7 @@ class PopupForm : Form
         if (!Totp.IsValid(key)) { SetStatus("Key must be base32 (A-Z, 2-7)", true, false); return; }
         if (Store.Has(accounts, name)) { SetStatus("'" + name + "' already exists", true, false); return; }
 
+        int prevContentH = list.Height + (accounts.Count > 0 ? 30 : 0);
         Account a = Store.Make(name, key);
         accounts.Add(a);
         try { Store.Save(accounts); }
@@ -4250,13 +4317,12 @@ class PopupForm : Form
         ClearRestoredStatus();
         tbName.Clear();
         tbKey.Clear();
-        LayoutPopup();
-        Location = PopupLocation();
         UpdateCodes();
         if (accounts.Count == 1) footer.ResetAnimation();
         list.SelectRow(accounts.Count - 1);
         list.Focus();
         SetStatus("Added " + name, false, true);
+        StartHeightAnimation(prevContentH);
     }
 
     Point PopupLocation()
@@ -4401,7 +4467,7 @@ class PopupForm : Form
     public void HidePopup(bool restoreFocus)
     {
         ResetTypeAhead();
-        lockedContentH = 0;
+        StopHeightAnimation();
         list.ResetHover();
         if (contextMenuOpen) { rowMenu.Close(); contextMenuOpen = false; }
         contextMenuAccount = null;
