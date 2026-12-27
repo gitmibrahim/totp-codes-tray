@@ -819,6 +819,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private var showingUndoStatus = false
     private var showingRestoredStatus = false
     private var restoredStatusUntil: TimeInterval = 0
+    private var lockedContentH: CGFloat = 0
     private let rootView = FlippedView()
     private let headerView = FlippedView()
     private let headerDivider = FlippedView()
@@ -1016,8 +1017,12 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
         let w = CodeListView.rowW
         let screenH = (NSScreen.main?.visibleFrame.height ?? 800)
-        let footerH = Self.footerBaseH + (hasAcc ? CountdownStripView.stripH : 0)
-        let rawListH = hasAcc ? CGFloat(accs.count) * CodeListView.rowH : Self.emptyH
+        let topOff: CGFloat = hasAcc ? CountdownStripView.stripH : 0
+        let footerH = Self.footerBaseH + topOff
+        var rawListH = hasAcc ? CGFloat(accs.count) * CodeListView.rowH : Self.emptyH
+        if lockedContentH > 0 {
+            rawListH = max(rawListH, lockedContentH - topOff)
+        }
         let maxListH = max(CodeListView.rowH * 2, screenH - footerH - Self.headerH - 28)
         let listH = min(rawListH, maxListH)
 
@@ -1155,6 +1160,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
     func hide(restoreFocus: Bool = false) {
         resetTypeAhead()
+        lockedContentH = 0
         listView.resetHover()
         timer?.invalidate()
         timer = nil
@@ -1285,6 +1291,10 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private func deleteAccount(_ acc: Account) {
         var accs = accountsProvider()
         guard let idx = accs.firstIndex(where: { $0 === acc }) else { return }
+        let prevContentH = listView.frame.height + (accs.isEmpty ? 0 : CountdownStripView.stripH)
+        if prevContentH > lockedContentH {
+            lockedContentH = prevContentH
+        }
         accs.remove(at: idx)
         do {
             try onAccountsChanged(accs)

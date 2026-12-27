@@ -1202,6 +1202,7 @@ class PopupWindow(Gtk.Window):
         self._showing_undo_status = False
         self._showing_restored_status = False
         self._restored_until = 0.0
+        self._locked_content_h = 0
         self._type_ahead = ""
         self._type_ahead_time = 0.0
 
@@ -1419,8 +1420,11 @@ class PopupWindow(Gtk.Window):
         self.countdown.set_visible(has_acc)
         header_h = self.HEADER_H
         wa = self._monitor_workarea()
-        footer_h = 84 + (CountdownStrip.STRIP_H if has_acc else 0)
+        top_off = CountdownStrip.STRIP_H if has_acc else 0
+        footer_h = 84 + top_off
         raw_h = len(self.accounts) * CodeListArea.ROW_H if has_acc else self.EMPTY_H
+        if self._locked_content_h > 0:
+            raw_h = max(raw_h, self._locked_content_h - top_off)
         max_h = max(CodeListArea.ROW_H * 2, wa.height - footer_h - header_h - 24)
         list_h = min(raw_h, max_h)
         self.code_list.set_size_request(CodeListArea.ROW_W, list_h)
@@ -1483,6 +1487,11 @@ class PopupWindow(Gtk.Window):
             idx = self.accounts.index(acc)
         except ValueError:
             return
+        prev_content_h = self.code_list.get_allocated_height() + (
+            CountdownStrip.STRIP_H if self.accounts else 0
+        )
+        if prev_content_h > self._locked_content_h:
+            self._locked_content_h = prev_content_h
         self.accounts.pop(idx)
         try:
             Store.save(self.accounts)
@@ -1668,6 +1677,7 @@ class PopupWindow(Gtk.Window):
 
     def hide_popup(self, restore_focus: bool = False) -> None:
         self._reset_type_ahead()
+        self._locked_content_h = 0
         self.code_list.reset_hover()
         if self._context_menu_open:
             self._row_menu.popdown()

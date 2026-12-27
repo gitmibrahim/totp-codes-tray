@@ -3574,6 +3574,7 @@ class PopupForm : Form
     double restoredStatusUntil;
     Color lastUndoBack = Color.Empty;
     Color lastUndoFore = Color.Empty;
+    int lockedContentH;
     string typeAhead = "";
     DateTime typeAheadTime = DateTime.MinValue;
 
@@ -3970,6 +3971,8 @@ class PopupForm : Form
         int topOff = hasAccounts ? 30 : 0;
         int footerH = FooterH + topOff;
         int rawH = hasAccounts ? accounts.Count * CodeList.RowH : EmptyH;
+        if (lockedContentH > 0)
+            rawH = Math.Max(rawH, lockedContentH - topOff);
         int maxH = Math.Max(CodeList.RowH * 2, Screen.FromPoint(Cursor.Position).WorkingArea.Height - footerH - headerOff - 24);
         int listH = Math.Min(rawH, maxH);
 
@@ -4033,6 +4036,8 @@ class PopupForm : Form
     {
         int idx = accounts.IndexOf(a);
         if (idx < 0) return;
+        int prevContentH = list.Height + (accounts.Count > 0 ? 30 : 0);
+        if (prevContentH > lockedContentH) lockedContentH = prevContentH;
         accounts.RemoveAt(idx);
         try { Store.Save(accounts); }
         catch (IOException)
@@ -4396,6 +4401,7 @@ class PopupForm : Form
     public void HidePopup(bool restoreFocus)
     {
         ResetTypeAhead();
+        lockedContentH = 0;
         list.ResetHover();
         if (contextMenuOpen) { rowMenu.Close(); contextMenuOpen = false; }
         contextMenuAccount = null;
