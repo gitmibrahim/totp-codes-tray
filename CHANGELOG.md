@@ -9,6 +9,11 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.8.3] - 2026-12-27
+
+### Fixed
+- enable Delete key, prevent duplicate Ubuntu tray icons, and truncate status text
+
 ## [1.8.2] - 2026-12-27
 
 ### Fixed
