@@ -4430,7 +4430,18 @@ class PopupForm : Form
         list.CheckCopyExpired();
         list.Invalidate();
         footer.ResetAnimation();
-        if (accounts.Count == 0)
+        bool undoActive = pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil;
+        if (undoActive)
+        {
+            if (accounts.Count > 0 && list.Selected < 0) list.SelectRow(0);
+            ActiveControl = btnUndo;
+            timer.Start();
+            Show();
+            Win32.ForceForeground(Handle);
+            Activate();
+            btnUndo.Focus();
+        }
+        else if (accounts.Count == 0)
         {
             ActiveControl = tbKey;
             timer.Start();

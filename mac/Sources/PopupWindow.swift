@@ -1210,7 +1210,18 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         panel.makeKeyAndOrderFront(nil)
 
         let accs = accountsProvider()
-        if accs.isEmpty {
+        let undoActive: Bool
+        if let pending = pendingUndo, Date().timeIntervalSince1970 < pending.expiresAt {
+            undoActive = true
+        } else {
+            undoActive = false
+        }
+        if undoActive {
+            if !accs.isEmpty && (listView.selected < 0 || listView.selected >= accs.count) {
+                listView.selectRow(0)
+            }
+            panel.makeFirstResponder(btnUndo)
+        } else if accs.isEmpty {
             panel.makeFirstResponder(tbKey)
         } else {
             if listView.selected < 0 || listView.selected >= accs.count {

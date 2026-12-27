@@ -1715,7 +1715,12 @@ class PopupWindow(Gtk.Window):
         self._update_undo_ui()
         self._position_popup()
         self.present()
-        if not self.accounts:
+        undo_active = self._pending_undo is not None and time.time() < self._pending_undo[2]
+        if undo_active:
+            if self.accounts and self.code_list.selected < 0:
+                self.code_list.select_row(0)
+            self.btn_undo.grab_focus()
+        elif not self.accounts:
             self.tb_key.grab_focus()
         else:
             if self.code_list.selected < 0:
