@@ -3482,6 +3482,8 @@ class PopupForm : Form
     IntPtr mouseHook = IntPtr.Zero;
     const double TypeAheadTimeoutMs = 1000.0;
     const double UndoDurationSec = 6.0;
+    const double RestoredDurationSec = 3.0;
+    const double RestoredFadeSec = 0.8;
     const double UndoAnimSec = 0.18;
     const int UndoBtnW = 56;
     const int UndoBtnH = 24;
@@ -3491,10 +3493,12 @@ class PopupForm : Form
     bool hasUpdate;
     bool contextMenuOpen;
     bool showingUndoStatus;
+    bool showingRestoredStatus;
     Account contextMenuAccount;
     Account pendingUndoAccount;
     int pendingUndoIndex = -1;
     double pendingUndoUntil;
+    double restoredStatusUntil;
     float undoAnimRaw;
     double lastUndoAnimTime = CodeList.NowSeconds();
     string typeAhead = "";
@@ -3665,6 +3669,7 @@ class PopupForm : Form
             list.TickAnimation();
             CheckUndoExpired();
             TickUndoAnimation();
+            TickRestoredStatus();
             footer.TickAnimation();
         };
 
@@ -3744,7 +3749,9 @@ class PopupForm : Form
         list.Pal = pal;
         footer.Pal = pal;
         if (showingUndoStatus && pendingUndoAccount != null)
-            SetStatus("Deleted " + pendingUndoAccount.Name, false, false);
+            SetStatus("Deleted " + pendingUndoAccount.Name, true, false);
+        else if (showingRestoredStatus)
+            TickRestoredStatus();
         else
             SetStatus("Add account", false, false);
         footer.Invalidate();
@@ -3956,6 +3963,7 @@ class PopupForm : Form
         }
 
         ResetTypeAhead();
+        ClearRestoredStatus();
         list.ClearCopiedIfSame(a);
         list.RemoveRevealState(a);
         pendingUndoAccount = a;
@@ -4003,7 +4011,46 @@ class PopupForm : Form
         if (accounts.Count == 1) footer.ResetAnimation();
         list.SelectRow(insertAt);
         list.Focus();
+        showingRestoredStatus = true;
+        restoredStatusUntil = CodeList.NowSeconds() + RestoredDurationSec;
         SetStatus("Restored " + a.Name, false, true);
+    }
+
+    static Color BlendColor(Color from, Color to, float t)
+    {
+        if (t < 0f) t = 0f;
+        if (t > 1f) t = 1f;
+        return Color.FromArgb(
+            (int)Math.Round(from.R + (to.R - from.R) * t),
+            (int)Math.Round(from.G + (to.G - from.G) * t),
+            (int)Math.Round(from.B + (to.B - from.B) * t));
+    }
+
+    void ClearRestoredStatus()
+    {
+        showingRestoredStatus = false;
+        restoredStatusUntil = 0.0;
+    }
+
+    void TickRestoredStatus()
+    {
+        if (!showingRestoredStatus) return;
+        double remaining = restoredStatusUntil - CodeList.NowSeconds();
+        if (remaining <= 0.0)
+        {
+            ClearRestoredStatus();
+            if (!showingUndoStatus) SetStatus("Add account", false, false);
+            return;
+        }
+        if (remaining >= RestoredFadeSec)
+        {
+            status.ForeColor = pal.Green;
+        }
+        else
+        {
+            float fade = 1f - (float)(remaining / RestoredFadeSec);
+            status.ForeColor = BlendColor(pal.Green, pal.RowAlt, fade);
+        }
     }
 
     static float EaseOutCubic(float t)
@@ -4066,7 +4113,7 @@ class PopupForm : Form
         {
             lastUndoAnimTime = CodeList.NowSeconds();
             showingUndoStatus = true;
-            SetStatus("Deleted " + pendingUndoAccount.Name, false, false);
+            SetStatus("Deleted " + pendingUndoAccount.Name, true, false);
             LayoutStatusRow();
         }
         else
@@ -4095,6 +4142,7 @@ class PopupForm : Form
         catch (IOException) { accounts.Remove(a); SetStatus("Could not save", true, false); return; }
 
         ClearUndoState(false);
+        ClearRestoredStatus();
         tbName.Clear();
         tbKey.Clear();
         LayoutPopup();
@@ -4183,6 +4231,7 @@ class PopupForm : Form
         }
         ResetTypeAhead();
         CheckUndoExpired();
+        ClearRestoredStatus();
         bool undoActive = pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil;
         undoAnimRaw = undoActive ? 1f : 0f;
         lastUndoAnimTime = CodeList.NowSeconds();

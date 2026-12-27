@@ -805,6 +805,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private static let footerBaseH: CGFloat = 80
     private static let typeAheadTimeout: TimeInterval = 1.0
     private static let undoDuration: TimeInterval = 6.0
+    private static let restoredDuration: TimeInterval = 3.0
+    private static let restoredFade: TimeInterval = 0.8
     private static let undoAnimSec: TimeInterval = 0.18
     private static let undoBtnW: CGFloat = 56
     private static let undoBtnH: CGFloat = 24
@@ -816,6 +818,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private var typeAheadTime: TimeInterval = 0
     private var pendingUndo: (account: Account, index: Int, expiresAt: TimeInterval)?
     private var showingUndoStatus = false
+    private var showingRestoredStatus = false
+    private var restoredStatusUntil: TimeInterval = 0
     private var undoAnimRaw: CGFloat = 0
     private var lastUndoAnimTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private let rootView = FlippedView()
@@ -970,7 +974,13 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         btnUpdate.fillColor = pal.blue
         btnUndo.fillColor = pal.blue
         btnAdd.fillColor = pal.blue
-        lblStatus.textColor = pal.muted
+        if showingUndoStatus, pendingUndo != nil {
+            lblStatus.textColor = pal.red
+        } else if showingRestoredStatus {
+            tickRestoredStatus()
+        } else {
+            lblStatus.textColor = pal.muted
+        }
         tbName.textColor = pal.text
         tbName.backgroundColor = pal.inputBg
         tbKey.textColor = pal.text
@@ -1107,6 +1117,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         }
         resetTypeAhead()
         checkUndoExpired()
+        clearRestoredStatus()
         let undoActive: Bool
         if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
             undoActive = true
@@ -1203,6 +1214,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         listView.tickAnimation()
         checkUndoExpired()
         tickUndoAnimation()
+        tickRestoredStatus()
         if !accountsProvider().isEmpty {
             countdownView.tick()
         }
@@ -1227,8 +1239,32 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     }
 
     private func setStatus(_ msg: String, color: NSColor) {
+        lblStatus.alphaValue = 1.0
         lblStatus.stringValue = msg
         lblStatus.textColor = color
+    }
+
+    private func clearRestoredStatus() {
+        showingRestoredStatus = false
+        restoredStatusUntil = 0
+        lblStatus.alphaValue = 1.0
+    }
+
+    private func tickRestoredStatus() {
+        guard showingRestoredStatus else { return }
+        let remaining = restoredStatusUntil - ProcessInfo.processInfo.systemUptime
+        if remaining <= 0 {
+            clearRestoredStatus()
+            if !showingUndoStatus {
+                setStatus("Add account", color: Palette.current.muted)
+            }
+            return
+        }
+        if remaining >= Self.restoredFade {
+            lblStatus.alphaValue = 1.0
+        } else {
+            lblStatus.alphaValue = max(0.0, min(1.0, CGFloat(remaining / Self.restoredFade)))
+        }
     }
 
     private func showRowContextMenu(for acc: Account, event: NSEvent) {
@@ -1262,6 +1298,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             return
         }
         resetTypeAhead()
+        clearRestoredStatus()
         listView.clearCopiedIfSame(acc)
         listView.removeRevealState(acc)
         pendingUndo = (account: acc, index: idx, expiresAt: ProcessInfo.processInfo.systemUptime + Self.undoDuration)
@@ -1310,6 +1347,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         }
         listView.selectRow(insertAt)
         panel.makeFirstResponder(listView)
+        showingRestoredStatus = true
+        restoredStatusUntil = ProcessInfo.processInfo.systemUptime + Self.restoredDuration
         setStatus("Restored \(pending.account.name)", color: pal.green)
     }
 
@@ -1367,7 +1406,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
             lastUndoAnimTime = ProcessInfo.processInfo.systemUptime
             showingUndoStatus = true
-            setStatus("Deleted \(pending.account.name)", color: Palette.current.muted)
+            setStatus("Deleted \(pending.account.name)", color: Palette.current.red)
             layoutStatusRow()
         } else {
             clearUndoState(resetStatus: showingUndoStatus)
@@ -1406,6 +1445,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             return
         }
         clearUndoState(resetStatus: false)
+        clearRestoredStatus()
         tbName.stringValue = ""
         tbKey.stringValue = ""
         layoutPopup()

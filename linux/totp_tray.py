@@ -1171,6 +1171,8 @@ class PopupWindow(Gtk.Window):
     HEADER_H = 37
     EMPTY_H = 70
     UNDO_DURATION = 6.0
+    RESTORED_DURATION = 3.0
+    RESTORED_FADE = 0.8
 
     def __init__(
         self,
@@ -1198,6 +1200,8 @@ class PopupWindow(Gtk.Window):
         self._context_menu_account: Optional[Account] = None
         self._pending_undo: Optional[Tuple[Account, int, float]] = None
         self._showing_undo_status = False
+        self._showing_restored_status = False
+        self._restored_until = 0.0
         self._type_ahead = ""
         self._type_ahead_time = 0.0
 
@@ -1364,7 +1368,9 @@ class PopupWindow(Gtk.Window):
         self.code_list.pal = self.pal
         self.countdown.pal = self.pal
         if self._showing_undo_status and self._pending_undo is not None:
-            self._set_status(f"Deleted {self._pending_undo[0].name}", "totp-muted")
+            self._set_status(f"Deleted {self._pending_undo[0].name}", "totp-err")
+        elif self._showing_restored_status:
+            self._tick_restored_status()
         else:
             self._set_status("Add account", "totp-muted")
         self._da_import.queue_draw()
@@ -1374,8 +1380,28 @@ class PopupWindow(Gtk.Window):
         self.countdown.queue_draw()
 
     def _set_status(self, text: str, kind: str = "totp-muted") -> None:
+        self.lbl_status.set_opacity(1.0)
         self.lbl_status.set_text(text)
         set_status_class(self.lbl_status, kind)
+
+    def _clear_restored_status(self) -> None:
+        self._showing_restored_status = False
+        self._restored_until = 0.0
+        self.lbl_status.set_opacity(1.0)
+
+    def _tick_restored_status(self) -> None:
+        if not self._showing_restored_status:
+            return
+        remaining = self._restored_until - time.monotonic()
+        if remaining <= 0.0:
+            self._clear_restored_status()
+            if not self._showing_undo_status:
+                self._set_status("Add account", "totp-muted")
+            return
+        if remaining >= self.RESTORED_FADE:
+            self.lbl_status.set_opacity(1.0)
+        else:
+            self.lbl_status.set_opacity(max(0.0, min(1.0, remaining / self.RESTORED_FADE)))
 
     def _monitor_workarea(self) -> Gdk.Rectangle:
         display = Gdk.Display.get_default()
@@ -1470,6 +1496,7 @@ class PopupWindow(Gtk.Window):
             return
 
         self._reset_type_ahead()
+        self._clear_restored_status()
         self.code_list.clear_copied_if_same(acc)
         self.code_list.remove_reveal_state(acc)
         self._pending_undo = (acc, idx, time.monotonic() + self.UNDO_DURATION)
@@ -1514,6 +1541,8 @@ class PopupWindow(Gtk.Window):
             self.countdown.reset()
         self.code_list.select_row(insert_at)
         self.code_list.grab_focus()
+        self._showing_restored_status = True
+        self._restored_until = time.monotonic() + self.RESTORED_DURATION
         self._set_status(f"Restored {acc.name}", "totp-ok")
 
     def _on_undo_revealed_changed(self, revealer: Gtk.Revealer, _pspec) -> None:
@@ -1538,7 +1567,7 @@ class PopupWindow(Gtk.Window):
             self.undo_revealer.show()
             self.undo_revealer.set_reveal_child(True)
             self._showing_undo_status = True
-            self._set_status(f"Deleted {acc.name}", "totp-muted")
+            self._set_status(f"Deleted {acc.name}", "totp-err")
         else:
             self._clear_undo_state(self._showing_undo_status)
 
@@ -1569,6 +1598,7 @@ class PopupWindow(Gtk.Window):
             return
 
         self._clear_undo_state(False)
+        self._clear_restored_status()
         self.tb_name.set_text("")
         self.tb_key.set_text("")
         self._layout_popup()
@@ -1601,6 +1631,7 @@ class PopupWindow(Gtk.Window):
         self.code_list.check_copy_expired()
         self.code_list.tick_animation()
         self._check_undo_expired()
+        self._tick_restored_status()
         if self.accounts:
             self.countdown.tick()
         return True
@@ -1610,6 +1641,7 @@ class PopupWindow(Gtk.Window):
             self._prev_x11_window = X11Focus.get_active_window()
         self._reset_type_ahead()
         self._check_undo_expired()
+        self._clear_restored_status()
         self._showing_undo_status = False
         self._set_status("Add account", "totp-muted")
         self._layout_popup()
