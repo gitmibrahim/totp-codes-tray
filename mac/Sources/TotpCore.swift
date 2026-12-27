@@ -42,6 +42,10 @@ enum AppPaths {
         appSupportDir().appendingPathComponent("accounts.dat")
     }
 
+    static func undoFile() -> URL {
+        appSupportDir().appendingPathComponent("undo.dat")
+    }
+
     static func keyFile() -> URL {
         appSupportDir().appendingPathComponent(".store.key")
     }
@@ -642,6 +646,49 @@ enum Store {
     static func has(_ accounts: [Account], name: String) -> Bool {
         let low = name.lowercased()
         return accounts.contains { $0.name.lowercased() == low }
+    }
+
+    static func saveUndo(account: Account, index: Int, expiresAt: TimeInterval) {
+        if locked || loadError != nil { return }
+        AppPaths.ensureAppSupportDir()
+        guard let master = KeychainProvider.getOrCreateKey(create: true) else { return }
+        let plain = "\(expiresAt)\t\(index)\t\(sanitizeName(account.name))\t\(account.key)"
+        let token = StoreCrypto.encrypt(master: master, plaintext: Data(plain.utf8))
+        try? AppPaths.writePrivateFile(Data(token.utf8), to: AppPaths.undoFile())
+    }
+
+    static func loadUndo() -> (account: Account, index: Int, expiresAt: TimeInterval)? {
+        let url = AppPaths.undoFile()
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let master = KeychainProvider.getOrCreateKey(create: false) else { return nil }
+        guard let token = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let clearData = StoreCrypto.decrypt(master: master, token: token),
+              let clear = String(data: clearData, encoding: .utf8) else {
+            clearUndo()
+            return nil
+        }
+        let parts = clear.components(separatedBy: "\t")
+        guard parts.count >= 4,
+              let exp = TimeInterval(parts[0]),
+              let idx = Int(parts[1]) else {
+            clearUndo()
+            return nil
+        }
+        if Date().timeIntervalSince1970 >= exp {
+            clearUndo()
+            return nil
+        }
+        let name = sanitizeName(parts[2])
+        let key = Totp.normalize(parts[3])
+        guard !name.isEmpty, Totp.isValid(key) else {
+            clearUndo()
+            return nil
+        }
+        return (make(name: name, key: key), idx, exp)
+    }
+
+    static func clearUndo() {
+        try? FileManager.default.removeItem(at: AppPaths.undoFile())
     }
 
     static func importLegacyDir(_ accounts: inout [Account], directory: URL) -> Int {

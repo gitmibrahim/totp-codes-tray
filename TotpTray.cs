@@ -43,6 +43,7 @@ static class Paths
     public static readonly string DataDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TOTP Codes Tray");
     public static readonly string StoreFile = Path.Combine(DataDir, "accounts.dat");
+    public static readonly string UndoFile = Path.Combine(DataDir, "undo.dat");
     public static readonly string SettingsFile = Path.Combine(DataDir, "settings.txt");
 }
 
@@ -371,6 +372,79 @@ static class Store
         foreach (Account a in list)
             if (string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase)) return true;
         return false;
+    }
+
+    public static void SaveUndo(Account a, int index, double expiresAtUtc)
+    {
+        if (a == null || LoadError != null) return;
+        try
+        {
+            EnsurePrivateDataDir();
+            string plain = expiresAtUtc.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                         + "\t" + index
+                         + "\t" + SanitizeName(a.Name)
+                         + "\t" + a.Key;
+            byte[] enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(plain), Entropy, DataProtectionScope.CurrentUser);
+            string tmp = Paths.UndoFile + ".tmp";
+            File.WriteAllText(tmp, Convert.ToBase64String(enc), Encoding.UTF8);
+            if (File.Exists(Paths.UndoFile))
+                File.Replace(tmp, Paths.UndoFile, null, true);
+            else
+                File.Move(tmp, Paths.UndoFile);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (CryptographicException) { }
+    }
+
+    public static bool LoadUndo(out Account a, out int index, out double expiresAtUtc)
+    {
+        a = null;
+        index = -1;
+        expiresAtUtc = 0.0;
+        if (!File.Exists(Paths.UndoFile)) return false;
+        try
+        {
+            string b64 = File.ReadAllText(Paths.UndoFile, Encoding.UTF8).Trim();
+            byte[] clear = ProtectedData.Unprotect(Convert.FromBase64String(b64), Entropy, DataProtectionScope.CurrentUser);
+            string[] parts = Encoding.UTF8.GetString(clear).Split('\t');
+            if (parts.Length < 4) { ClearUndo(); return false; }
+            double exp;
+            int idx;
+            if (!double.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out exp) ||
+                !int.TryParse(parts[1], out idx))
+            {
+                ClearUndo();
+                return false;
+            }
+            if (CodeList.NowSeconds() >= exp)
+            {
+                ClearUndo();
+                return false;
+            }
+            string name = SanitizeName(parts[2]);
+            string key = Totp.Normalize(parts[3]);
+            if (string.IsNullOrEmpty(name) || !Totp.IsValid(key))
+            {
+                ClearUndo();
+                return false;
+            }
+            a = Make(name, key);
+            index = idx;
+            expiresAtUtc = exp;
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (CryptographicException) { ClearUndo(); return false; }
+        catch (FormatException) { ClearUndo(); return false; }
+    }
+
+    public static void ClearUndo()
+    {
+        try { if (File.Exists(Paths.UndoFile)) File.Delete(Paths.UndoFile); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     // One-time import from the plain-text launcher files of the earlier shell/PowerShell version
@@ -3481,10 +3555,9 @@ class PopupForm : Form
     readonly Win32.LowLevelMouseProc mouseProc;
     IntPtr mouseHook = IntPtr.Zero;
     const double TypeAheadTimeoutMs = 1000.0;
-    const double UndoDurationSec = 6.0;
+    const double UndoDurationSec = 10.0;
     const double RestoredDurationSec = 3.0;
     const double RestoredFadeSec = 0.8;
-    const double UndoAnimSec = 0.18;
     const int UndoBtnW = 56;
     const int UndoBtnH = 24;
     const int UndoGap = 6;
@@ -3499,8 +3572,8 @@ class PopupForm : Form
     int pendingUndoIndex = -1;
     double pendingUndoUntil;
     double restoredStatusUntil;
-    float undoAnimRaw;
-    double lastUndoAnimTime = CodeList.NowSeconds();
+    Color lastUndoBack = Color.Empty;
+    Color lastUndoFore = Color.Empty;
     string typeAhead = "";
     DateTime typeAheadTime = DateTime.MinValue;
 
@@ -3675,6 +3748,21 @@ class PopupForm : Form
 
         Deactivate += delegate { if (!contextMenuOpen && Visible) HidePopup(false); };
 
+        Account savedUndoAcc;
+        int savedUndoIdx;
+        double savedUndoExp;
+        if (Store.LoadUndo(out savedUndoAcc, out savedUndoIdx, out savedUndoExp) &&
+            !Store.Has(accounts, savedUndoAcc.Name))
+        {
+            pendingUndoAccount = savedUndoAcc;
+            pendingUndoIndex = savedUndoIdx;
+            pendingUndoUntil = savedUndoExp;
+        }
+        else if (savedUndoAcc != null)
+        {
+            Store.ClearUndo();
+        }
+
         ApplyTheme();
         LayoutPopup();
     }
@@ -3731,17 +3819,9 @@ class PopupForm : Form
         btnQrScan.FlatAppearance.MouseDownBackColor = pal.Sel;
         btnQrScan.ForeColor = pal.Blue;
         btnQrScan.Invalidate();
-        btnUndo.BackColor = pal.Blue;
-        btnUndo.ForeColor = Color.White;
-        btnUndo.FlatAppearance.MouseOverBackColor = Color.FromArgb(
-            Math.Min(255, pal.Blue.R + 18),
-            Math.Min(255, pal.Blue.G + 18),
-            Math.Min(255, pal.Blue.B + 18));
-        btnUndo.FlatAppearance.MouseDownBackColor = Color.FromArgb(
-            Math.Max(0, pal.Blue.R - 18),
-            Math.Max(0, pal.Blue.G - 18),
-            Math.Max(0, pal.Blue.B - 18));
-        btnUndo.Invalidate();
+        lastUndoBack = Color.Empty;
+        lastUndoFore = Color.Empty;
+        ApplyUndoFade();
         header.BackColor = pal.RowAlt;
         btnUpdate.BackColor = pal.Blue;
         btnUpdate.ForeColor = Color.White;
@@ -3969,6 +4049,7 @@ class PopupForm : Form
         pendingUndoAccount = a;
         pendingUndoIndex = idx;
         pendingUndoUntil = CodeList.NowSeconds() + UndoDurationSec;
+        Store.SaveUndo(a, idx, pendingUndoUntil);
         showingUndoStatus = true;
 
         if (accounts.Count == 0) list.SelectRow(-1);
@@ -4053,45 +4134,60 @@ class PopupForm : Form
         }
     }
 
-    static float EaseOutCubic(float t)
-    {
-        float inv = 1f - t;
-        return 1f - inv * inv * inv;
-    }
-
     void LayoutStatusRow()
     {
         int totalW = CodeList.RowW;
         int topOff = accounts.Count > 0 ? 30 : 0;
-        float r = EaseOutCubic(undoAnimRaw);
-        int shift = (int)Math.Round((UndoBtnW + UndoGap) * r);
-        status.SetBounds(10, 10 + topOff, Math.Max(40, totalW - 48 - shift), 20);
-        btnQrScan.SetBounds(totalW - 36 - shift, 6 + topOff, 26, 26);
-        int undoX = totalW - 10 - UndoBtnW + (int)Math.Round((1f - r) * (UndoBtnW + 10));
-        btnUndo.SetBounds(undoX, 7 + topOff, UndoBtnW, UndoBtnH);
-        btnUndo.Visible = (undoAnimRaw > 0.01f);
+        bool undoActive = pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil;
+        if (undoActive)
+        {
+            btnQrScan.Visible = false;
+            btnUndo.Visible = true;
+            status.SetBounds(10, 10 + topOff, totalW - 10 - UndoBtnW - UndoGap - 10, 20);
+            btnUndo.SetBounds(totalW - 10 - UndoBtnW, 7 + topOff, UndoBtnW, UndoBtnH);
+            ApplyUndoFade();
+        }
+        else
+        {
+            btnUndo.Visible = false;
+            btnQrScan.Visible = true;
+            status.SetBounds(10, 10 + topOff, totalW - 48, 20);
+            btnQrScan.SetBounds(totalW - 36, 6 + topOff, 26, 26);
+        }
+    }
+
+    void ApplyUndoFade()
+    {
+        if (pendingUndoAccount == null) return;
+        double remaining = pendingUndoUntil - CodeList.NowSeconds();
+        if (remaining < 0.0) remaining = 0.0;
+        float progress = 1f - (float)(remaining / UndoDurationSec);
+        if (progress < 0f) progress = 0f;
+        if (progress > 1f) progress = 1f;
+        float blendT = 0.5f * progress; // fade from 100% down to 50%
+        Color bg = BlendColor(pal.Blue, pal.RowAlt, blendT);
+        Color fg = BlendColor(Color.White, pal.RowAlt, blendT);
+        if (bg != lastUndoBack || fg != lastUndoFore)
+        {
+            lastUndoBack = bg;
+            lastUndoFore = fg;
+            btnUndo.BackColor = bg;
+            btnUndo.ForeColor = fg;
+            btnUndo.FlatAppearance.MouseOverBackColor = Color.FromArgb(
+                Math.Min(255, bg.R + 18),
+                Math.Min(255, bg.G + 18),
+                Math.Min(255, bg.B + 18));
+            btnUndo.FlatAppearance.MouseDownBackColor = Color.FromArgb(
+                Math.Max(0, bg.R - 18),
+                Math.Max(0, bg.G - 18),
+                Math.Max(0, bg.B - 18));
+        }
     }
 
     void TickUndoAnimation()
     {
-        double now = CodeList.NowSeconds();
-        double dt = now - lastUndoAnimTime;
-        lastUndoAnimTime = now;
-        if (dt <= 0.0 || dt > 0.25) dt = 0.045;
-        float target = (pendingUndoAccount != null && now < pendingUndoUntil) ? 1f : 0f;
-        if (Math.Abs(undoAnimRaw - target) < 0.001f) return;
-        float step = (float)(dt / UndoAnimSec);
-        if (target > undoAnimRaw)
-        {
-            undoAnimRaw += step;
-            if (undoAnimRaw > 1f) undoAnimRaw = 1f;
-        }
-        else
-        {
-            undoAnimRaw -= step;
-            if (undoAnimRaw < 0f) undoAnimRaw = 0f;
-        }
-        LayoutStatusRow();
+        if (pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil)
+            ApplyUndoFade();
     }
 
     void ClearUndoState(bool resetStatus)
@@ -4099,6 +4195,9 @@ class PopupForm : Form
         pendingUndoAccount = null;
         pendingUndoIndex = -1;
         pendingUndoUntil = 0.0;
+        lastUndoBack = Color.Empty;
+        lastUndoFore = Color.Empty;
+        Store.ClearUndo();
         if (resetStatus || showingUndoStatus)
         {
             showingUndoStatus = false;
@@ -4111,7 +4210,8 @@ class PopupForm : Form
     {
         if (pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil)
         {
-            lastUndoAnimTime = CodeList.NowSeconds();
+            lastUndoBack = Color.Empty;
+            lastUndoFore = Color.Empty;
             showingUndoStatus = true;
             SetStatus("Deleted " + pendingUndoAccount.Name, true, false);
             LayoutStatusRow();
@@ -4232,9 +4332,6 @@ class PopupForm : Form
         ResetTypeAhead();
         CheckUndoExpired();
         ClearRestoredStatus();
-        bool undoActive = pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil;
-        undoAnimRaw = undoActive ? 1f : 0f;
-        lastUndoAnimTime = CodeList.NowSeconds();
         showingUndoStatus = false;
         SetStatus("Add account", false, false);
         LayoutPopup();

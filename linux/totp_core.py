@@ -65,6 +65,10 @@ class Paths:
         return os.path.join(Paths.config_dir(), "accounts.dat")
 
     @staticmethod
+    def undo_file() -> str:
+        return os.path.join(Paths.config_dir(), "undo.dat")
+
+    @staticmethod
     def key_file() -> str:
         return os.path.join(Paths.config_dir(), ".store.key")
 
@@ -638,6 +642,74 @@ class Store:
     def has(accounts: List[Account], name: str) -> bool:
         low = name.lower()
         return any(a.name.lower() == low for a in accounts)
+
+    @classmethod
+    def save_undo(cls, acc: Account, index: int, expires_at: float) -> None:
+        if cls.locked or cls.load_error:
+            return
+        try:
+            cfg_dir = Paths.config_dir()
+            os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+            master = KeyringProvider.get_or_create_key(create=True)
+            if master is None:
+                return
+            plain = f"{expires_at!r}\t{index}\t{cls.sanitize_name(acc.name)}\t{acc.key}"
+            token = _encrypt_secret(master, plain.encode("utf-8"))
+            target = Paths.undo_file()
+            tmp = target + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            try:
+                os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    @classmethod
+    def load_undo(cls) -> Optional[Tuple[Account, int, float]]:
+        path = Paths.undo_file()
+        if not os.path.isfile(path):
+            return None
+        master = KeyringProvider.get_or_create_key(create=False)
+        if master is None:
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+            parts = _decrypt_secret(master, token).decode("utf-8").split("\t")
+            if len(parts) < 4:
+                cls.clear_undo()
+                return None
+            exp = float(parts[0])
+            idx = int(parts[1])
+            if time.time() >= exp:
+                cls.clear_undo()
+                return None
+            name = cls.sanitize_name(parts[2])
+            key = Totp.normalize(parts[3])
+            if not name or not Totp.is_valid(key):
+                cls.clear_undo()
+                return None
+            return (cls.make(name, key), idx, exp)
+        except OSError:
+            return None
+        except Exception:
+            cls.clear_undo()
+            return None
+
+    @staticmethod
+    def clear_undo() -> None:
+        try:
+            path = Paths.undo_file()
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
 
     @staticmethod
     def import_legacy_dir(accounts: List[Account], directory: str) -> int:

@@ -804,10 +804,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private static let emptyH: CGFloat = 70
     private static let footerBaseH: CGFloat = 80
     private static let typeAheadTimeout: TimeInterval = 1.0
-    private static let undoDuration: TimeInterval = 6.0
+    private static let undoDuration: TimeInterval = 10.0
     private static let restoredDuration: TimeInterval = 3.0
     private static let restoredFade: TimeInterval = 0.8
-    private static let undoAnimSec: TimeInterval = 0.18
     private static let undoBtnW: CGFloat = 56
     private static let undoBtnH: CGFloat = 24
     private static let undoGap: CGFloat = 6
@@ -820,8 +819,6 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private var showingUndoStatus = false
     private var showingRestoredStatus = false
     private var restoredStatusUntil: TimeInterval = 0
-    private var undoAnimRaw: CGFloat = 0
-    private var lastUndoAnimTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private let rootView = FlippedView()
     private let headerView = FlippedView()
     private let headerDivider = FlippedView()
@@ -953,6 +950,12 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
         panel.onKeyEvent = { [weak self] event in
             self?.handleKeyEvent(event) ?? false
+        }
+
+        if let saved = Store.loadUndo(), !Store.has(accountsProvider(), name: saved.account.name) {
+            pendingUndo = saved
+        } else {
+            Store.clearUndo()
         }
 
         applyTheme()
@@ -1118,14 +1121,6 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         resetTypeAhead()
         checkUndoExpired()
         clearRestoredStatus()
-        let undoActive: Bool
-        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
-            undoActive = true
-        } else {
-            undoActive = false
-        }
-        undoAnimRaw = undoActive ? 1.0 : 0.0
-        lastUndoAnimTime = ProcessInfo.processInfo.systemUptime
         showingUndoStatus = false
         lblStatus.stringValue = "Add account"
         lblStatus.textColor = Palette.current.muted
@@ -1301,7 +1296,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         clearRestoredStatus()
         listView.clearCopiedIfSame(acc)
         listView.removeRevealState(acc)
-        pendingUndo = (account: acc, index: idx, expiresAt: ProcessInfo.processInfo.systemUptime + Self.undoDuration)
+        let expiresAt = Date().timeIntervalSince1970 + Self.undoDuration
+        pendingUndo = (account: acc, index: idx, expiresAt: expiresAt)
+        Store.saveUndo(account: acc, index: idx, expiresAt: expiresAt)
         showingUndoStatus = true
 
         if accs.isEmpty {
@@ -1352,47 +1349,40 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         setStatus("Restored \(pending.account.name)", color: pal.green)
     }
 
-    private static func easeOutCubic(_ t: CGFloat) -> CGFloat {
-        let inv = 1.0 - t
-        return 1.0 - inv * inv * inv
-    }
-
     private func layoutStatusRow() {
         let w = CodeListView.rowW
         let y: CGFloat = accountsProvider().isEmpty ? 0 : CountdownStripView.stripH
-        let r = Self.easeOutCubic(undoAnimRaw)
-        let shift = (Self.undoBtnW + Self.undoGap) * r
-        lblStatus.frame = NSRect(x: 10, y: y + 10, width: max(40, w - 50 - shift), height: 18)
-        btnQrScan.frame = NSRect(x: w - 36 - shift, y: y + 6, width: 26, height: 26)
-        let undoX = w - 10 - Self.undoBtnW + (1.0 - r) * (Self.undoBtnW + 10)
-        btnUndo.frame = NSRect(x: undoX, y: y + 7, width: Self.undoBtnW, height: Self.undoBtnH)
-        btnUndo.alphaValue = r
-        btnUndo.isHidden = (undoAnimRaw <= 0.01)
+        if let pending = pendingUndo, Date().timeIntervalSince1970 < pending.expiresAt {
+            btnQrScan.isHidden = true
+            btnUndo.isHidden = false
+            lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 10 - Self.undoBtnW - Self.undoGap - 10, height: 18)
+            btnUndo.frame = NSRect(x: w - 10 - Self.undoBtnW, y: y + 7, width: Self.undoBtnW, height: Self.undoBtnH)
+            applyUndoFade()
+        } else {
+            btnUndo.isHidden = true
+            btnUndo.alphaValue = 1.0
+            btnQrScan.isHidden = false
+            lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 50, height: 18)
+            btnQrScan.frame = NSRect(x: w - 36, y: y + 6, width: 26, height: 26)
+        }
+    }
+
+    private func applyUndoFade() {
+        guard let pending = pendingUndo else { return }
+        let remaining = max(0.0, pending.expiresAt - Date().timeIntervalSince1970)
+        let progress = max(0.0, min(1.0, 1.0 - remaining / Self.undoDuration))
+        btnUndo.alphaValue = CGFloat(1.0 - 0.5 * progress)
     }
 
     private func tickUndoAnimation() {
-        let now = ProcessInfo.processInfo.systemUptime
-        var dt = now - lastUndoAnimTime
-        lastUndoAnimTime = now
-        if dt <= 0 || dt > 0.25 { dt = 0.045 }
-        let target: CGFloat
-        if let pending = pendingUndo, now < pending.expiresAt {
-            target = 1.0
-        } else {
-            target = 0.0
+        if let pending = pendingUndo, Date().timeIntervalSince1970 < pending.expiresAt {
+            applyUndoFade()
         }
-        guard abs(undoAnimRaw - target) >= 0.001 else { return }
-        let step = CGFloat(dt / Self.undoAnimSec)
-        if target > undoAnimRaw {
-            undoAnimRaw = min(1.0, undoAnimRaw + step)
-        } else {
-            undoAnimRaw = max(0.0, undoAnimRaw - step)
-        }
-        layoutStatusRow()
     }
 
     private func clearUndoState(resetStatus: Bool) {
         pendingUndo = nil
+        Store.clearUndo()
         if resetStatus || showingUndoStatus {
             showingUndoStatus = false
             if resetStatus {
@@ -1403,8 +1393,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     }
 
     private func updateUndoUI() {
-        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
-            lastUndoAnimTime = ProcessInfo.processInfo.systemUptime
+        if let pending = pendingUndo, Date().timeIntervalSince1970 < pending.expiresAt {
             showingUndoStatus = true
             setStatus("Deleted \(pending.account.name)", color: Palette.current.red)
             layoutStatusRow()
@@ -1414,7 +1403,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     }
 
     private func checkUndoExpired() {
-        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime >= pending.expiresAt {
+        if let pending = pendingUndo, Date().timeIntervalSince1970 >= pending.expiresAt {
             clearUndoState(resetStatus: showingUndoStatus)
         }
     }
