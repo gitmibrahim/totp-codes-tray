@@ -9,6 +9,14 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-27
+
+### Fixed
+- fix shortcut registration, enable .deb updates, and stop Wayland resize loop
+
+### Changed
+- add delay and progressive backoff for Launchpad PPA uploads [skip release]
+
 ## [1.8.0] - 2026-12-27
 
 ### Added
