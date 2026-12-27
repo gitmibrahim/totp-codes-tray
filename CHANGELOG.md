@@ -9,6 +9,23 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-27
+
+### Added
+- polish Undo flow and animate popup height transitions
+- animate popup height smoothly on add, delete, and undo [skip release]
+- replace QR with 10s fading Undo persisted across restarts [skip release]
+
+### Fixed
+- auto-focus Undo button when reopening popup [skip release]
+- prevent record overlap on restore and auto-focus Undo button [skip release]
+- lock popup height on delete until closed to prevent jumping [skip release]
+- show Deleted status in red and fade Restored status over 3s [skip release]
+- style Undo button in blue, widen to prevent clipping, and slide QR icon left [skip release]
+
+### Changed
+- update tracked Windows build and installer artifacts [skip release]
+
 ## [1.7.0] - 2026-12-27
 
 ### Added
