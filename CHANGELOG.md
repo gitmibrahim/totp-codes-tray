@@ -9,6 +9,12 @@ platform-specific entries are prefixed with **Windows**, **Linux**, or **macOS**
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-27
+
+### Added
+- delete accounts via right-click menu or hover trash icon with timed Undo
+- show clipboard checkmark on copied row for 5s [skip release]
+
 ## [1.6.0] - 2026-12-25
 
 ### Added
