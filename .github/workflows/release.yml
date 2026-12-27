@@ -576,6 +576,7 @@ jobs:
           echo "Upstream version: $APP_VERSION"
 
           read -r -a SERIES_LIST <<< "$PPA_SERIES"
+          UPLOADED_PREV=0
           for SERIES in "${SERIES_LIST[@]}"; do
             if ! [[ "$SERIES" =~ ^[a-z]+$ ]]; then
               echo "::error::Invalid Ubuntu series name: '$SERIES' (expected lowercase letters only)."
@@ -652,15 +653,23 @@ jobs:
 
             CHANGES="${WORK}/${PKG_NAME}_${SRC_VER}_source.changes"
             debsign -k"$KEY_ID" -p"$GPG_WRAPPER" "$CHANGES"
-            for ATTEMPT in 1 2 3; do
+            if [ "$UPLOADED_PREV" -eq 1 ]; then
+              echo "Waiting 20s before next Launchpad PPA upload..."
+              sleep 20
+            fi
+            DELAYS=(20 35 50 70 0)
+            for IDX in "${!DELAYS[@]}"; do
+              ATTEMPT=$((IDX + 1))
               if dput -u "ppa:${LP_USER}/${PPA_NAME}" "$CHANGES"; then
+                UPLOADED_PREV=1
                 break
               fi
-              if [ "$ATTEMPT" -eq 3 ]; then
+              WAIT="${DELAYS[$IDX]}"
+              if [ "$WAIT" -eq 0 ]; then
                 exit 1
               fi
-              echo "dput failed (attempt ${ATTEMPT}/3); retrying in 15s..."
-              sleep 15
+              echo "dput failed (attempt ${ATTEMPT}/${#DELAYS[@]}); retrying in ${WAIT}s..."
+              sleep "$WAIT"
             done
           done
 
