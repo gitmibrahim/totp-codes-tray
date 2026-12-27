@@ -301,6 +301,157 @@ enum Art {
         }
     }
 
+    private static func distToSegment(px: Double, py: Double, x0: Double, y0: Double, x1: Double, y1: Double) -> Double {
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let len2 = dx * dx + dy * dy
+        if len2 <= 1e-6 { return hypot(px - x0, py - y0) }
+        let t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / len2))
+        return hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+    }
+
+    private static func drawClipboardCheck(
+        _ buf: inout [UInt8],
+        imgSize: Int,
+        ax: Int,
+        ay: Int,
+        aw: Int,
+        ah: Int,
+        color: (UInt8, UInt8, UInt8, UInt8)
+    ) {
+        let s = min(aw, ah)
+        guard s >= 8 else { return }
+        let ox = ax + (aw - s) / 2
+        let oy = ay + (ah - s) / 2
+
+        let stroke = max(1, Int((Double(s) / 13.5).rounded()))
+        var bw = max(8, Int((Double(s) * 0.75).rounded()))
+        if (s - bw) % 2 == 1 { bw -= 1 }
+        let bx = ox + (s - bw) / 2
+        let by = oy + max(stroke + 1, Int((Double(s) * 0.17).rounded()))
+        let bh = s - (by - oy) - (s <= 18 ? 0 : max(0, Int((Double(s) * 0.03).rounded())))
+
+        var clipW = max(4, Int((Double(bw) * 0.50).rounded()))
+        if (bw - clipW) % 2 == 1 { clipW += 1 }
+        let clipX = bx + (bw - clipW) / 2
+        let clipH = max(3, Int((Double(s) * 0.18).rounded()))
+        let clipY = oy + max(1, (by - oy) - max(1, Int((Double(s) * 0.09).rounded())))
+
+        var nubW = max(2, Int((Double(clipW) * 0.55).rounded()))
+        if (clipW - nubW) % 2 == 1 { nubW += 1 }
+        let nubX = clipX + (clipW - nubW) / 2
+        let nubH = max(1, clipY - oy)
+
+        // Board outline
+        fillRect(&buf, size: imgSize, x: bx, y: by, w: bw, h: stroke, color: color)
+        fillRect(&buf, size: imgSize, x: bx, y: by + bh - stroke, w: bw, h: stroke, color: color)
+        fillRect(&buf, size: imgSize, x: bx, y: by, w: stroke, h: bh, color: color)
+        fillRect(&buf, size: imgSize, x: bx + bw - stroke, y: by, w: stroke, h: bh, color: color)
+
+        // Clear small side notches on top edge so the clip separates cleanly
+        let gap = stroke >= 2 ? max(1, stroke / 2) : 1
+        let yStart = max(0, by)
+        let yEnd = min(imgSize, by + stroke)
+        if yStart < yEnd {
+            let lStart = max(bx + stroke, clipX - gap)
+            let lEnd = min(imgSize, clipX)
+            let rStart = max(0, clipX + clipW)
+            let rEnd = min(bx + bw - stroke, clipX + clipW + gap)
+            for py in yStart..<yEnd {
+                if lStart < lEnd {
+                    for px in lStart..<lEnd {
+                        let idx = (py * imgSize + px) * 4
+                        buf[idx] = 0; buf[idx + 1] = 0; buf[idx + 2] = 0; buf[idx + 3] = 0
+                    }
+                }
+                if rStart < rEnd {
+                    for px in rStart..<rEnd {
+                        let idx = (py * imgSize + px) * 4
+                        buf[idx] = 0; buf[idx + 1] = 0; buf[idx + 2] = 0; buf[idx + 3] = 0
+                    }
+                }
+            }
+        }
+
+        // Solid top clip + raised nub
+        fillRect(&buf, size: imgSize, x: nubX, y: oy, w: nubW, h: nubH, color: color)
+        fillRect(&buf, size: imgSize, x: clipX, y: clipY, w: clipW, h: clipH, color: color)
+
+        // Centered checkmark inside the board cavity (union SDF so corner doesn't double-blend)
+        let itop = max(by + stroke, clipY + clipH)
+        let ibot = by + bh - stroke
+        let ileft = bx + stroke
+        let iright = bx + bw - stroke
+        let iw = Double(iright - ileft)
+        let ih = Double(ibot - itop)
+        guard iw >= 4, ih >= 4 else { return }
+
+        let x1 = Double(ileft) + iw * 0.16
+        let y1 = Double(itop) + ih * 0.52
+        let x2 = Double(ileft) + iw * 0.42
+        let y2 = Double(itop) + ih * 0.76
+        let x3 = Double(ileft) + iw * 0.85
+        let y3 = Double(itop) + ih * 0.22
+        let rad = max(0.75, Double(s) * 0.048)
+
+        let y0i = max(itop, Int(floor(min(y1, min(y2, y3)) - rad - 1.5)))
+        let y1i = min(ibot, Int(ceil(max(y1, max(y2, y3)) + rad + 1.5)))
+        let x0i = max(ileft, Int(floor(min(x1, min(x2, x3)) - rad - 1.5)))
+        let x1i = min(iright, Int(ceil(max(x1, max(x2, x3)) + rad + 1.5)))
+        guard x0i < x1i, y0i < y1i else { return }
+
+        for y in y0i..<y1i {
+            let py = Double(y) + 0.5
+            for x in x0i..<x1i {
+                let px = Double(x) + 0.5
+                let d = min(
+                    distToSegment(px: px, py: py, x0: x1, y0: y1, x1: x2, y1: y2),
+                    distToSegment(px: px, py: py, x0: x2, y0: y2, x1: x3, y1: y3)
+                )
+                let cov = max(0.0, min(1.0, rad + 0.5 - d))
+                if cov > 0.01 {
+                    let a = UInt8(min(255.0, (Double(color.3) * cov).rounded()))
+                    blendPixel(&buf, size: imgSize, x: x, y: y, r: color.0, g: color.1, b: color.2, a: a)
+                }
+            }
+        }
+    }
+
+    /// Crisp monochrome clipboard-with-checkmark NSImage for marking the most recently
+    /// copied row inside the popup (white on dark backgrounds, near-black on light backgrounds).
+    static func clipboardImage(size: Int = 20, darkBackground: Bool) -> NSImage {
+        let color: (UInt8, UInt8, UInt8, UInt8) = darkBackground ? (255, 255, 255, 255) : (24, 24, 24, 255)
+        let img = NSImage(size: NSSize(width: size, height: size))
+
+        for scale in [1, 2] {
+            let px = size * scale
+            var buf = [UInt8](repeating: 0, count: px * px * 4)
+            drawClipboardCheck(&buf, imgSize: px, ax: 0, ay: 0, aw: px, ah: px, color: color)
+            if let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: px,
+                pixelsHigh: px,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: px * 4,
+                bitsPerPixel: 32
+            ), let dst = rep.bitmapData {
+                buf.withUnsafeBytes { src in
+                    if let base = src.baseAddress {
+                        memcpy(dst, base, px * px * 4)
+                    }
+                }
+                rep.size = NSSize(width: size, height: size)
+                img.addRepresentation(rep)
+            }
+        }
+        img.isTemplate = false
+        return img
+    }
+
     /// Creates a crisp Retina-ready colored NSImage for the copy-feedback animation:
     /// the entire clipboard glows and pulses blue (with subtle tinted body and soft outer
     /// aura) while cross-fading back to the monochrome "2FA" glyph. Non-template so macOS

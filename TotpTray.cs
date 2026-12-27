@@ -2027,7 +2027,17 @@ static class Art
         catch (Exception) { return false; }
     }
 
-    static void DrawClipboard(Bitmap bmp, Rectangle area, Color color)
+    public static void DrawClipboardCheck(Bitmap bmp, Rectangle area, Color color)
+    {
+        DrawClipboardInternal(bmp, area, color, true);
+    }
+
+    public static void DrawClipboard(Bitmap bmp, Rectangle area, Color color)
+    {
+        DrawClipboardInternal(bmp, area, color, false);
+    }
+
+    static void DrawClipboardInternal(Bitmap bmp, Rectangle area, Color color, bool withCheck)
     {
         int s = Math.Min(area.Width, area.Height);
         if (s < 8) return;
@@ -2079,6 +2089,30 @@ static class Art
                 // Solid top clip + raised nub
                 g.FillRectangle(brush, nubX, oy, nubW, nubH);
                 g.FillRectangle(brush, clipX, clipY, clipW, clipH);
+
+                if (withCheck)
+                {
+                    int ctop = Math.Max(by + stroke, clipY + clipH);
+                    int cbot = by + bh - stroke;
+                    int cleft = bx + stroke;
+                    int cright = bx + bw - stroke;
+                    int cw = cright - cleft;
+                    int ch = cbot - ctop;
+                    if (cw < 4 || ch < 4) return;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    float penW = Math.Max(1.5f, s * 0.096f);
+                    using (Pen pen = new Pen(color, penW))
+                    {
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        pen.LineJoin = LineJoin.Round;
+                        PointF p1 = new PointF(cleft + cw * 0.16f, ctop + ch * 0.52f);
+                        PointF p2 = new PointF(cleft + cw * 0.42f, ctop + ch * 0.76f);
+                        PointF p3 = new PointF(cleft + cw * 0.85f, ctop + ch * 0.22f);
+                        g.DrawLines(pen, new PointF[] { p1, p2, p3 });
+                    }
+                    return;
+                }
 
                 // Text lines centered vertically inside the board
                 int padX = stroke + Math.Max(1, (int)Math.Round(s * 0.08));
@@ -2392,6 +2426,8 @@ class CodeList : Panel
 {
     public const int RowW = 278;
     public const int RowH = 62;
+    const double CopiedIconDurationSec = 5.0;
+    const int CopiedIconSize = 20;
     static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     static readonly TextFormatFlags LeftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -2403,6 +2439,56 @@ class CodeList : Panel
     public event Action<char> KeyCharTyped;
     public event Action UserClicked;
     int scrollOffset = 0;
+    Account copiedAccount;
+    double copiedUntil = 0.0;
+    Bitmap copiedIconDark;
+    Bitmap copiedIconLight;
+
+    public void MarkCopied(Account a)
+    {
+        copiedAccount = a;
+        copiedUntil = NowSeconds() + CopiedIconDurationSec;
+        Invalidate();
+    }
+
+    public void CheckCopyExpired()
+    {
+        if (copiedAccount != null && NowSeconds() >= copiedUntil)
+        {
+            copiedAccount = null;
+            copiedUntil = 0.0;
+            Invalidate();
+        }
+    }
+
+    Bitmap GetCopiedIcon(bool darkBg)
+    {
+        if (darkBg)
+        {
+            if (copiedIconLight == null)
+            {
+                copiedIconLight = new Bitmap(CopiedIconSize, CopiedIconSize);
+                Art.DrawClipboardCheck(copiedIconLight, new Rectangle(0, 0, CopiedIconSize, CopiedIconSize), Color.White);
+            }
+            return copiedIconLight;
+        }
+        if (copiedIconDark == null)
+        {
+            copiedIconDark = new Bitmap(CopiedIconSize, CopiedIconSize);
+            Art.DrawClipboardCheck(copiedIconDark, new Rectangle(0, 0, CopiedIconSize, CopiedIconSize), Color.FromArgb(24, 24, 24));
+        }
+        return copiedIconDark;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            if (copiedIconDark != null) { copiedIconDark.Dispose(); copiedIconDark = null; }
+            if (copiedIconLight != null) { copiedIconLight.Dispose(); copiedIconLight = null; }
+        }
+        base.Dispose(disposing);
+    }
 
     public CodeList()
     {
@@ -2509,18 +2595,33 @@ class CodeList : Panel
         }
 
         ClampScroll();
+        double now = NowSeconds();
+        if (copiedAccount != null && now >= copiedUntil)
+        {
+            copiedAccount = null;
+            copiedUntil = 0.0;
+        }
+        bool darkBg = Pal.Bg.GetBrightness() < 0.5f;
         for (int i = 0; i < Items.Count; i++)
         {
             Account a = Items[i];
             int y = i * RowH - scrollOffset;
             if (y + RowH <= 0 || y >= Height) continue;
+            bool isCopied = copiedAccount != null && object.ReferenceEquals(a, copiedAccount) && now < copiedUntil;
             Color bg = (i == Selected) ? Pal.Sel : ((i % 2 == 0) ? Pal.Bg : Pal.RowAlt);
             using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, 0, y, RowW, RowH);
 
-            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(16, y + 6, RowW - 30, 22), Pal.Name,
+            int nameRightPad = isCopied ? 56 : 30;
+            TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(16, y + 6, RowW - nameRightPad, 22), Pal.Name,
                 LeftFlags | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, a.Hmac == null ? "invalid key" : Group(a.Code), Fonts.Code,
                 new Rectangle(14, y + 25, 190, 32), Pal.Text, LeftFlags);
+
+            if (isCopied)
+            {
+                Bitmap icon = GetCopiedIcon(darkBg);
+                g.DrawImageUnscaled(icon, RowW - 14 - CopiedIconSize, y + (RowH - CopiedIconSize) / 2);
+            }
 
             if (i < Items.Count - 1)
             {
@@ -3268,6 +3369,7 @@ class PopupForm : Form
         timer.Tick += delegate
         {
             UpdateCodes();
+            list.CheckCopyExpired();
             footer.TickAnimation();
         };
 
@@ -3519,6 +3621,7 @@ class PopupForm : Form
     void CopyAndClose(Account a)
     {
         if (!CopyAccount(a)) return;
+        list.MarkCopied(a);
         string name = a.Name;
         HidePopup(true);
         if (AccountCopied != null) AccountCopied(name);
@@ -3628,6 +3731,8 @@ class PopupForm : Form
         LayoutPopup();
         Location = PopupLocation();
         UpdateCodes();
+        list.CheckCopyExpired();
+        list.Invalidate();
         footer.ResetAnimation();
         if (accounts.Count == 0)
         {

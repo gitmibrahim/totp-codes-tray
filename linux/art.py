@@ -235,6 +235,116 @@ def _draw_clipboard(
         _fill_rect(buf, img_size, lx, ly, w, lh, color)
 
 
+def _dist_to_segment(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    dx = x1 - x0
+    dy = y1 - y0
+    len2 = dx * dx + dy * dy
+    if len2 <= 1e-6:
+        return math.hypot(px - x0, py - y0)
+    t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / len2))
+    return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+
+
+def _draw_clipboard_check(
+    buf: bytearray,
+    img_size: int,
+    ax: int,
+    ay: int,
+    aw: int,
+    ah: int,
+    color: Tuple[int, int, int, int],
+) -> None:
+    """Pixel-aligned monochrome clipboard glyph with a centered checkmark inside."""
+    s = min(aw, ah)
+    if s < 8:
+        return
+    ox = ax + (aw - s) // 2
+    oy = ay + (ah - s) // 2
+
+    stroke = max(1, round(s / 13.5))
+    bw = max(8, round(s * 0.75))
+    if (s - bw) % 2 == 1:
+        bw -= 1
+    bx = ox + (s - bw) // 2
+    by = oy + max(stroke + 1, round(s * 0.17))
+    bh = s - (by - oy) - (0 if s <= 18 else max(0, round(s * 0.03)))
+
+    clip_w = max(4, round(bw * 0.50))
+    if (bw - clip_w) % 2 == 1:
+        clip_w += 1
+    clip_x = bx + (bw - clip_w) // 2
+    clip_h = max(3, round(s * 0.18))
+    clip_y = oy + max(1, (by - oy) - max(1, round(s * 0.09)))
+
+    nub_w = max(2, round(clip_w * 0.55))
+    if (clip_w - nub_w) % 2 == 1:
+        nub_w += 1
+    nub_x = clip_x + (clip_w - nub_w) // 2
+    nub_h = max(1, clip_y - oy)
+
+    # Board outline
+    _fill_rect(buf, img_size, bx, by, bw, stroke, color)
+    _fill_rect(buf, img_size, bx, by + bh - stroke, bw, stroke, color)
+    _fill_rect(buf, img_size, bx, by, stroke, bh, color)
+    _fill_rect(buf, img_size, bx + bw - stroke, by, stroke, bh, color)
+
+    # Clear small side notches on top edge so the clip separates cleanly
+    gap = max(1, stroke // 2) if stroke >= 2 else 1
+    for py in range(max(0, by), min(img_size, by + stroke)):
+        for px in range(max(bx + stroke, clip_x - gap), clip_x):
+            if 0 <= px < img_size:
+                idx = (py * img_size + px) * 4
+                buf[idx] = buf[idx + 1] = buf[idx + 2] = buf[idx + 3] = 0
+        for px in range(clip_x + clip_w, min(bx + bw - stroke, clip_x + clip_w + gap)):
+            if 0 <= px < img_size:
+                idx = (py * img_size + px) * 4
+                buf[idx] = buf[idx + 1] = buf[idx + 2] = buf[idx + 3] = 0
+
+    # Solid top clip + raised nub
+    _fill_rect(buf, img_size, nub_x, oy, nub_w, nub_h, color)
+    _fill_rect(buf, img_size, clip_x, clip_y, clip_w, clip_h, color)
+
+    # Centered checkmark inside the board cavity (union SDF so corner doesn't double-blend)
+    itop = max(by + stroke, clip_y + clip_h)
+    ibot = by + bh - stroke
+    ileft = bx + stroke
+    iright = bx + bw - stroke
+    iw = iright - ileft
+    ih = ibot - itop
+    if iw < 4 or ih < 4:
+        return
+
+    x1, y1 = ileft + iw * 0.16, itop + ih * 0.52
+    x2, y2 = ileft + iw * 0.42, itop + ih * 0.76
+    x3, y3 = ileft + iw * 0.85, itop + ih * 0.22
+    rad = max(0.75, s * 0.048)
+
+    y0_i = max(itop, int(math.floor(min(y1, y2, y3) - rad - 1.5)))
+    y1_i = min(ibot, int(math.ceil(max(y1, y2, y3) + rad + 1.5)))
+    x0_i = max(ileft, int(math.floor(min(x1, x2, x3) - rad - 1.5)))
+    x1_i = min(iright, int(math.ceil(max(x1, x2, x3) + rad + 1.5)))
+    for y in range(y0_i, y1_i):
+        py = y + 0.5
+        for x in range(x0_i, x1_i):
+            px = x + 0.5
+            d = min(
+                _dist_to_segment(px, py, x1, y1, x2, y2),
+                _dist_to_segment(px, py, x2, y2, x3, y3),
+            )
+            cov = max(0.0, min(1.0, rad + 0.5 - d))
+            if cov > 0.01:
+                a = int(min(255, round(color[3] * cov)))
+                _blend_pixel(buf, img_size, x, y, color[0], color[1], color[2], a)
+
+
+def render_clipboard_rgba(size: int = 20, light_panel: bool = True) -> bytes:
+    """Monochrome clipboard-with-checkmark icon (black on light, white on dark)."""
+    buf = _make_rgba_buffer(size)
+    color = (24, 24, 24, 255) if light_panel else (255, 255, 255, 255)
+    _draw_clipboard_check(buf, size, 0, 0, size, size, color)
+    return bytes(buf)
+
+
 def render_tray_rgba(size: int = 24, light_panel: bool = False) -> bytes:
     """Monochrome '2FA' tray icon on a transparent background."""
     buf = _make_rgba_buffer(size)

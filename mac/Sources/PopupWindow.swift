@@ -210,6 +210,8 @@ final class QrScanIconButton: NSButton {
 final class CodeListView: NSView {
     static let rowW: CGFloat = 278
     static let rowH: CGFloat = 62
+    private static let copiedIconDuration: TimeInterval = 5.0
+    private static let copiedIconSize: CGFloat = 20
 
     var accountsProvider: () -> [Account]
     var onActivate: (Account) -> Void
@@ -217,6 +219,24 @@ final class CodeListView: NSView {
     var selected: Int = -1
     var scrollOffset: CGFloat = 0
     private var tracking: NSTrackingArea?
+    private weak var copiedAccount: Account?
+    private var copiedUntil: TimeInterval = 0
+    private lazy var copiedIconLight: NSImage = Art.clipboardImage(size: Int(Self.copiedIconSize), darkBackground: true)
+    private lazy var copiedIconDark: NSImage = Art.clipboardImage(size: Int(Self.copiedIconSize), darkBackground: false)
+
+    func markCopied(_ acc: Account) {
+        copiedAccount = acc
+        copiedUntil = ProcessInfo.processInfo.systemUptime + Self.copiedIconDuration
+        needsDisplay = true
+    }
+
+    func checkCopyExpired() {
+        if copiedAccount != nil && ProcessInfo.processInfo.systemUptime >= copiedUntil {
+            copiedAccount = nil
+            copiedUntil = 0
+            needsDisplay = true
+        }
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -365,21 +385,42 @@ final class CodeListView: NSView {
             .foregroundColor: pal.text,
         ]
 
+        let now = ProcessInfo.processInfo.systemUptime
+        if copiedAccount != nil && now >= copiedUntil {
+            copiedAccount = nil
+            copiedUntil = 0
+        }
+        let bgRGB = pal.bg.usingColorSpace(.sRGB) ?? pal.bg
+        let darkBg = (0.299 * bgRGB.redComponent + 0.587 * bgRGB.greenComponent + 0.114 * bgRGB.blueComponent) < 0.5
+
         for (i, acc) in accs.enumerated() {
             let y = CGFloat(i) * Self.rowH - scrollOffset
             if y + Self.rowH <= 0 || y >= bounds.height { continue }
 
+            let isCopied = (copiedAccount != nil && acc === copiedAccount && now < copiedUntil)
             let rowBg = (i == selected) ? pal.sel : (i % 2 == 0 ? pal.bg : pal.rowAlt)
             rowBg.setFill()
             NSRect(x: 0, y: y, width: bounds.width, height: Self.rowH).fill()
 
+            let nameRightPad: CGFloat = isCopied ? 56 : 30
             (acc.name as NSString).draw(
-                in: NSRect(x: 16, y: y + 8, width: bounds.width - 30, height: 18),
+                in: NSRect(x: 16, y: y + 8, width: bounds.width - nameRightPad, height: 18),
                 withAttributes: nameAttrs
             )
 
             let codeStr = acc.secret == nil ? "invalid key" : Self.groupCode(acc.code)
             (codeStr as NSString).draw(at: NSPoint(x: 14, y: y + 26), withAttributes: codeAttrs)
+
+            if isCopied {
+                let icon = darkBg ? copiedIconLight : copiedIconDark
+                let iconRect = NSRect(
+                    x: bounds.width - 14 - Self.copiedIconSize,
+                    y: y + (Self.rowH - Self.copiedIconSize) / 2.0,
+                    width: Self.copiedIconSize,
+                    height: Self.copiedIconSize
+                )
+                icon.draw(in: iconRect)
+            }
 
             if i < accs.count - 1 {
                 pal.border.setFill()
@@ -849,6 +890,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
     private func copyAndClose(_ acc: Account) {
         guard copyAccount(acc) else { return }
+        listView.markCopied(acc)
         let name = acc.name
         hide(restoreFocus: true)
         onCopied(name)
@@ -863,6 +905,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         lblStatus.textColor = Palette.current.muted
         layoutPopup()
         updateCodes()
+        listView.checkCopyExpired()
+        listView.needsDisplay = true
         countdownView.reset()
         positionPopup(anchorButton: anchorButton)
 
@@ -938,6 +982,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             return
         }
         updateCodes()
+        listView.checkCopyExpired()
         if !accountsProvider().isEmpty {
             countdownView.tick()
         }

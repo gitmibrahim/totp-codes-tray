@@ -33,7 +33,7 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from art import render_badge_rgba, render_tray_fade_rgba, render_tray_rgba, write_icons, write_png
+from art import render_badge_rgba, render_clipboard_rgba, render_tray_fade_rgba, render_tray_rgba, write_icons, write_png
 from qr_decoder import decode_pixbuf, decode_rgba, try_zbarimg_file
 from totp_core import (
     APP_ID,
@@ -438,6 +438,8 @@ def set_status_class(label: Gtk.Label, kind: str) -> None:
 class CodeListArea(Gtk.DrawingArea):
     ROW_W = 278
     ROW_H = 62
+    COPIED_ICON_DURATION = 5.0
+    COPIED_ICON_SIZE = 20
 
     def __init__(
         self,
@@ -452,6 +454,10 @@ class CodeListArea(Gtk.DrawingArea):
         self.selected = 0 if accounts else -1
         self.scroll_offset = 0
         self.pal = PALETTE_LIGHT
+        self._copied_account: Optional[Account] = None
+        self._copied_until = 0.0
+        self._clip_pixbuf_dark: Optional[GdkPixbuf.Pixbuf] = None
+        self._clip_pixbuf_light: Optional[GdkPixbuf.Pixbuf] = None
 
         self.set_can_focus(True)
         self.add_events(
@@ -541,6 +547,28 @@ class CodeListArea(Gtk.DrawingArea):
         win.set_cursor(Gdk.Cursor.new_for_display(self.get_display(), ctype))
         return False
 
+    def mark_copied(self, acc: Account) -> None:
+        self._copied_account = acc
+        self._copied_until = time.monotonic() + self.COPIED_ICON_DURATION
+        self.queue_draw()
+
+    def check_copy_expired(self) -> None:
+        if self._copied_account is not None and time.monotonic() >= self._copied_until:
+            self._copied_account = None
+            self._copied_until = 0.0
+            self.queue_draw()
+
+    def _get_copied_pixbuf(self, dark_bg: bool) -> GdkPixbuf.Pixbuf:
+        if dark_bg:
+            if self._clip_pixbuf_light is None:
+                rgba = render_clipboard_rgba(self.COPIED_ICON_SIZE, light_panel=False)
+                self._clip_pixbuf_light = pixbuf_from_rgba(rgba, self.COPIED_ICON_SIZE)
+            return self._clip_pixbuf_light
+        if self._clip_pixbuf_dark is None:
+            rgba = render_clipboard_rgba(self.COPIED_ICON_SIZE, light_panel=True)
+            self._clip_pixbuf_dark = pixbuf_from_rgba(rgba, self.COPIED_ICON_SIZE)
+        return self._clip_pixbuf_dark
+
     @staticmethod
     def _group(code: str) -> str:
         return f"{code[:3]} {code[3:]}" if len(code) == 6 else code
@@ -568,12 +596,22 @@ class CodeListArea(Gtk.DrawingArea):
             return True
 
         self._clamp_scroll()
+        now = time.monotonic()
+        if self._copied_account is not None and now >= self._copied_until:
+            self._copied_account = None
+            self._copied_until = 0.0
+        dark_bg = (0.299 * pal.bg[0] + 0.587 * pal.bg[1] + 0.114 * pal.bg[2]) < 0.5
 
         for i, acc in enumerate(self.accounts):
             y = i * self.ROW_H - self.scroll_offset
             if y + self.ROW_H <= 0 or y >= h:
                 continue
 
+            is_copied = (
+                self._copied_account is not None
+                and acc is self._copied_account
+                and now < self._copied_until
+            )
             bg = pal.sel if i == self.selected else (pal.bg if i % 2 == 0 else pal.row_alt)
             cr.set_source_rgb(*bg)
             cr.rectangle(0, y, w, self.ROW_H)
@@ -581,7 +619,8 @@ class CodeListArea(Gtk.DrawingArea):
 
             # Account name (with ellipsis clipping via Pango)
             layout = self.create_pango_layout(acc.name)
-            layout.set_width((w - 30) * Pango.SCALE)
+            name_pad = 56 if is_copied else 30
+            layout.set_width((w - name_pad) * Pango.SCALE)
             layout.set_ellipsize(Pango.EllipsizeMode.END)
             desc = Pango.FontDescription("Sans Semi-Bold 10")
             layout.set_font_description(desc)
@@ -598,6 +637,16 @@ class CodeListArea(Gtk.DrawingArea):
             cr.set_source_rgb(*pal.text)
             cr.move_to(14, y + 48)
             cr.show_text(code_text)
+
+            if is_copied:
+                pb = self._get_copied_pixbuf(dark_bg)
+                Gdk.cairo_set_source_pixbuf(
+                    cr,
+                    pb,
+                    w - 14 - self.COPIED_ICON_SIZE,
+                    y + (self.ROW_H - self.COPIED_ICON_SIZE) // 2,
+                )
+                cr.paint()
 
             if i < len(self.accounts) - 1:
                 cr.set_source_rgb(*pal.border)
@@ -1111,6 +1160,7 @@ class PopupWindow(Gtk.Window):
     def _copy_and_close(self, acc: Account) -> None:
         if not self._copy_account(acc):
             return
+        self.code_list.mark_copied(acc)
         name = acc.name
         self.hide_popup(True)
         if self.on_copied is not None:
@@ -1167,6 +1217,7 @@ class PopupWindow(Gtk.Window):
             self._timer_id = 0
             return False
         self._update_codes()
+        self.code_list.check_copy_expired()
         if self.accounts:
             self.countdown.tick()
         return True
@@ -1178,6 +1229,8 @@ class PopupWindow(Gtk.Window):
         self._set_status("Add account", "totp-muted")
         self._layout_popup()
         self._update_codes()
+        self.code_list.check_copy_expired()
+        self.code_list.queue_draw()
         self.countdown.reset()
         self.show_all()
         if not self.accounts:
