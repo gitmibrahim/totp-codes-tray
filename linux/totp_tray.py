@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 # Ensure sibling modules resolve even when invoked via symlink
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -306,6 +306,25 @@ def _build_css(pal: Palette) -> bytes:
     button.totp-icon-btn:hover {{
         background-color: {_hex(pal.sel)};
     }}
+    button.totp-undo-btn {{
+        background-image: none;
+        background-color: transparent;
+        color: {_hex(pal.blue)};
+        border: none;
+        border-radius: 2px;
+        padding: 0 6px;
+        font-weight: 600;
+        font-size: 12px;
+        min-height: 20px;
+        box-shadow: none;
+    }}
+    button.totp-undo-btn:hover {{
+        background-color: {_hex(pal.sel)};
+    }}
+    button.totp-undo-btn:focus {{
+        outline: 1.5px dotted {_hex(pal.blue)};
+        outline-offset: -2px;
+    }}
     label.totp-name {{
         color: {_hex(pal.name)};
         font-size: 13px;
@@ -440,35 +459,52 @@ class CodeListArea(Gtk.DrawingArea):
     ROW_H = 62
     COPIED_ICON_DURATION = 5.0
     COPIED_ICON_SIZE = 20
+    DELETE_ICON_SIZE = 20
+    ICON_GAP = 6
+    ICON_RIGHT_MARGIN = 14
+    HOVER_ANIM_SEC = 0.18
 
     def __init__(
         self,
         accounts: List[Account],
         on_activate: Callable[[Account], None],
         on_user_click: Optional[Callable[[], None]] = None,
+        on_delete: Optional[Callable[[Account], None]] = None,
+        on_context_menu: Optional[Callable[[Account, Gdk.EventButton], None]] = None,
     ):
         super().__init__()
         self.accounts = accounts
         self.on_activate = on_activate
         self.on_user_click = on_user_click
+        self.on_delete = on_delete
+        self.on_context_menu = on_context_menu
         self.selected = 0 if accounts else -1
         self.scroll_offset = 0
         self.pal = PALETTE_LIGHT
         self._copied_account: Optional[Account] = None
         self._copied_until = 0.0
+        self._hovered_account: Optional[Account] = None
+        self._hover_on_delete = False
+        self._reveal: Dict[int, float] = {}
+        self._last_anim_time = time.monotonic()
+        self._last_pointer: Optional[Tuple[float, float]] = None
         self._clip_pixbuf_dark: Optional[GdkPixbuf.Pixbuf] = None
         self._clip_pixbuf_light: Optional[GdkPixbuf.Pixbuf] = None
 
         self.set_can_focus(True)
+        self.set_has_tooltip(True)
         self.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
             | Gdk.EventMask.SCROLL_MASK
             | Gdk.EventMask.SMOOTH_SCROLL_MASK
         )
         self.connect("draw", self._on_draw)
         self.connect("button-press-event", self._on_button_press)
         self.connect("motion-notify-event", self._on_motion)
+        self.connect("leave-notify-event", self._on_leave)
+        self.connect("query-tooltip", self._on_query_tooltip)
         self.connect("scroll-event", self._on_scroll)
 
     def _height(self) -> int:
@@ -511,6 +547,107 @@ class CodeListArea(Gtk.DrawingArea):
         if 0 <= self.selected < len(self.accounts):
             self.on_activate(self.accounts[self.selected])
 
+    @staticmethod
+    def _ease_out_cubic(t: float) -> float:
+        inv = 1.0 - t
+        return 1.0 - inv * inv * inv
+
+    def _trash_hit_contains(self, x: float, y: float, row_y: float) -> bool:
+        hx0 = self.ROW_W - self.ICON_RIGHT_MARGIN - self.DELETE_ICON_SIZE - 6
+        hy0 = row_y + (self.ROW_H - 32) / 2.0
+        return hx0 <= x <= hx0 + self.DELETE_ICON_SIZE + 12 and hy0 <= y <= hy0 + 32
+
+    def _update_hover_at(self, x: float, y: float) -> None:
+        self._last_pointer = (x, y)
+        idx = int(y + self.scroll_offset) // self.ROW_H
+        if 0 <= idx < len(self.accounts):
+            next_acc: Optional[Account] = self.accounts[idx]
+            next_del = self._trash_hit_contains(x, y, idx * self.ROW_H - self.scroll_offset)
+        else:
+            next_acc = None
+            next_del = False
+        changed = (next_acc is not self._hovered_account) or (next_del != self._hover_on_delete)
+        self._hovered_account = next_acc
+        self._hover_on_delete = next_del
+        win = self.get_window()
+        if win is not None:
+            ctype = Gdk.CursorType.HAND2 if next_acc is not None else Gdk.CursorType.ARROW
+            win.set_cursor(Gdk.Cursor.new_for_display(self.get_display(), ctype))
+        if changed:
+            self.trigger_tooltip_query()
+            self.queue_draw()
+
+    def clear_copied_if_same(self, acc: Account) -> None:
+        if self._copied_account is acc:
+            self._copied_account = None
+            self._copied_until = 0.0
+            self.queue_draw()
+
+    def remove_reveal_state(self, acc: Account) -> None:
+        changed = self._reveal.pop(id(acc), None) is not None
+        if self._hovered_account is acc:
+            self._hovered_account = None
+            self._hover_on_delete = False
+            changed = True
+        if changed:
+            self.trigger_tooltip_query()
+            self.queue_draw()
+
+    def reset_hover(self) -> None:
+        if self._hovered_account is None and not self._hover_on_delete:
+            return
+        self._hovered_account = None
+        self._hover_on_delete = False
+        self._last_pointer = None
+        win = self.get_window()
+        if win is not None:
+            win.set_cursor(Gdk.Cursor.new_for_display(self.get_display(), Gdk.CursorType.ARROW))
+        self.trigger_tooltip_query()
+        self.queue_draw()
+
+    def tick_animation(self) -> None:
+        now = time.monotonic()
+        dt = now - self._last_anim_time
+        self._last_anim_time = now
+        if dt <= 0.0 or dt > 0.25:
+            dt = 0.045
+        step = dt / self.HOVER_ANIM_SEC
+        changed = False
+        target_id = id(self._hovered_account) if self._hovered_account is not None else None
+        if target_id is not None and target_id not in self._reveal:
+            self._reveal[target_id] = 0.0
+
+        if self._reveal:
+            live_ids = {id(a) for a in self.accounts}
+            for key in list(self._reveal.keys()):
+                if key not in live_ids:
+                    del self._reveal[key]
+                    changed = True
+                    continue
+                cur = self._reveal[key]
+                if key == target_id:
+                    if cur < 1.0:
+                        self._reveal[key] = min(1.0, cur + step)
+                        changed = True
+                else:
+                    nxt = cur - step
+                    if nxt <= 0.0:
+                        del self._reveal[key]
+                    else:
+                        self._reveal[key] = nxt
+                    changed = True
+        if changed:
+            self.queue_draw()
+
+    def _on_query_tooltip(self, _widget, x: int, y: int, keyboard_mode: bool, tooltip: Gtk.Tooltip) -> bool:
+        if keyboard_mode:
+            return False
+        idx = int(y + self.scroll_offset) // self.ROW_H
+        if 0 <= idx < len(self.accounts) and self._trash_hit_contains(x, y, idx * self.ROW_H - self.scroll_offset):
+            tooltip.set_text("Delete account")
+            return True
+        return False
+
     def _on_scroll(self, _widget, event: Gdk.EventScroll) -> bool:
         if self._max_scroll() <= 0:
             return False
@@ -523,29 +660,108 @@ class CodeListArea(Gtk.DrawingArea):
             if ok:
                 self.scroll_offset += int(dy * self.ROW_H * 0.6)
         self._clamp_scroll()
+        if self._last_pointer is not None:
+            self._update_hover_at(self._last_pointer[0], self._last_pointer[1])
         self.queue_draw()
         return True
 
     def _on_button_press(self, _widget, event: Gdk.EventButton) -> bool:
-        if event.button != 1:
-            return False
         idx = int(event.y + self.scroll_offset) // self.ROW_H
-        if 0 <= idx < len(self.accounts):
+        if not (0 <= idx < len(self.accounts)):
+            return False
+        acc = self.accounts[idx]
+        if event.button == 3:
             if self.on_user_click is not None:
                 self.on_user_click()
             self.grab_focus()
             self.select_row(idx)
-            self.activate_selected()
+            if self.on_context_menu is not None:
+                self.on_context_menu(acc, event)
+            return True
+        if event.button != 1:
+            return False
+        if self._trash_hit_contains(event.x, event.y, idx * self.ROW_H - self.scroll_offset):
+            if self.on_user_click is not None:
+                self.on_user_click()
+            if self.on_delete is not None:
+                self.on_delete(acc)
+            return True
+        if self.on_user_click is not None:
+            self.on_user_click()
+        self.grab_focus()
+        self.select_row(idx)
+        self.activate_selected()
         return True
 
     def _on_motion(self, _widget, event: Gdk.EventMotion) -> bool:
-        win = self.get_window()
-        if win is None:
-            return False
-        idx = int(event.y + self.scroll_offset) // self.ROW_H
-        ctype = Gdk.CursorType.HAND2 if 0 <= idx < len(self.accounts) else Gdk.CursorType.ARROW
-        win.set_cursor(Gdk.Cursor.new_for_display(self.get_display(), ctype))
+        self._update_hover_at(event.x, event.y)
         return False
+
+    def _on_leave(self, _widget, _event: Gdk.EventCrossing) -> bool:
+        self.reset_hover()
+        return False
+
+    @staticmethod
+    def _draw_trash_icon(
+        cr: cairo.Context,
+        x: float,
+        y: float,
+        size: float,
+        color: Tuple[float, float, float],
+        alpha: float,
+    ) -> None:
+        cx = x + size / 2.0
+        cy = y + size / 2.0
+        cr.save()
+        cr.set_source_rgba(color[0], color[1], color[2], alpha)
+        cr.set_line_width(1.6)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        # Lid handle
+        cr.move_to(cx - 2.5, cy - 4.0)
+        cr.line_to(cx - 2.5, cy - 6.5)
+        cr.line_to(cx + 2.5, cy - 6.5)
+        cr.line_to(cx + 2.5, cy - 4.0)
+        cr.stroke()
+        # Lid line
+        cr.move_to(cx - 6.0, cy - 4.0)
+        cr.line_to(cx + 6.0, cy - 4.0)
+        cr.stroke()
+        # Tapered bin body
+        cr.move_to(cx - 4.5, cy - 4.0)
+        cr.line_to(cx - 3.8, cy + 6.0)
+        cr.line_to(cx + 3.8, cy + 6.0)
+        cr.line_to(cx + 4.5, cy - 4.0)
+        cr.stroke()
+        # Inner ribs
+        cr.move_to(cx - 1.6, cy - 1.2)
+        cr.line_to(cx - 1.6, cy + 3.6)
+        cr.move_to(cx + 1.6, cy - 1.2)
+        cr.line_to(cx + 1.6, cy + 3.6)
+        cr.stroke()
+        cr.restore()
+
+    @staticmethod
+    def _fill_rounded_rect(
+        cr: cairo.Context,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        radius: float,
+        color: Tuple[float, float, float],
+        alpha: float,
+    ) -> None:
+        cr.save()
+        cr.new_sub_path()
+        cr.arc(x + w - radius, y + radius, radius, -math.pi / 2.0, 0)
+        cr.arc(x + w - radius, y + h - radius, radius, 0, math.pi / 2.0)
+        cr.arc(x + radius, y + h - radius, radius, math.pi / 2.0, math.pi)
+        cr.arc(x + radius, y + radius, radius, math.pi, 1.5 * math.pi)
+        cr.close_path()
+        cr.set_source_rgba(color[0], color[1], color[2], alpha)
+        cr.fill()
+        cr.restore()
 
     def mark_copied(self, acc: Account) -> None:
         self._copied_account = acc
@@ -601,6 +817,7 @@ class CodeListArea(Gtk.DrawingArea):
             self._copied_account = None
             self._copied_until = 0.0
         dark_bg = (0.299 * pal.bg[0] + 0.587 * pal.bg[1] + 0.114 * pal.bg[2]) < 0.5
+        trash_base_x = w - self.ICON_RIGHT_MARGIN - self.DELETE_ICON_SIZE
 
         for i, acc in enumerate(self.accounts):
             y = i * self.ROW_H - self.scroll_offset
@@ -612,6 +829,10 @@ class CodeListArea(Gtk.DrawingArea):
                 and acc is self._copied_account
                 and now < self._copied_until
             )
+            raw_r = self._reveal.get(id(acc), 0.0)
+            r = self._ease_out_cubic(raw_r)
+            is_hovered_row = self._hovered_account is acc
+
             bg = pal.sel if i == self.selected else (pal.bg if i % 2 == 0 else pal.row_alt)
             cr.set_source_rgb(*bg)
             cr.rectangle(0, y, w, self.ROW_H)
@@ -619,7 +840,7 @@ class CodeListArea(Gtk.DrawingArea):
 
             # Account name (with ellipsis clipping via Pango)
             layout = self.create_pango_layout(acc.name)
-            name_pad = 56 if is_copied else 30
+            name_pad = 30 + (26 if is_copied else 0) + int(round(26 * r))
             layout.set_width((w - name_pad) * Pango.SCALE)
             layout.set_ellipsize(Pango.EllipsizeMode.END)
             desc = Pango.FontDescription("Sans Semi-Bold 10")
@@ -640,13 +861,27 @@ class CodeListArea(Gtk.DrawingArea):
 
             if is_copied:
                 pb = self._get_copied_pixbuf(dark_bg)
-                Gdk.cairo_set_source_pixbuf(
-                    cr,
-                    pb,
-                    w - 14 - self.COPIED_ICON_SIZE,
-                    y + (self.ROW_H - self.COPIED_ICON_SIZE) // 2,
-                )
+                clip_x = trash_base_x - (self.DELETE_ICON_SIZE + self.ICON_GAP) * r
+                clip_y = y + (self.ROW_H - self.COPIED_ICON_SIZE) / 2.0
+                Gdk.cairo_set_source_pixbuf(cr, pb, clip_x, clip_y)
                 cr.paint()
+
+            if r > 0.01:
+                trash_x = trash_base_x + (1.0 - r) * 6.0
+                trash_y = y + (self.ROW_H - self.DELETE_ICON_SIZE) / 2.0
+                if is_hovered_row and self._hover_on_delete:
+                    self._fill_rounded_rect(
+                        cr,
+                        trash_x - 4.0,
+                        trash_y - 4.0,
+                        self.DELETE_ICON_SIZE + 8.0,
+                        self.DELETE_ICON_SIZE + 8.0,
+                        4.0,
+                        pal.red,
+                        0.14 * r,
+                    )
+                icon_col = pal.red if (is_hovered_row and self._hover_on_delete) else pal.muted
+                self._draw_trash_icon(cr, trash_x, trash_y, self.DELETE_ICON_SIZE, icon_col, r)
 
             if i < len(self.accounts) - 1:
                 cr.set_source_rgb(*pal.border)
@@ -937,6 +1172,7 @@ def _make_qr_scan_icon_button(pal_getter: Callable[[], Palette], tooltip: str, o
 class PopupWindow(Gtk.Window):
     HEADER_H = 37
     EMPTY_H = 70
+    UNDO_DURATION = 6.0
 
     def __init__(
         self,
@@ -960,6 +1196,10 @@ class PopupWindow(Gtk.Window):
         self._timer_id = 0
         self._focus_out_timer_id = 0
         self._has_update = False
+        self._context_menu_open = False
+        self._context_menu_account: Optional[Account] = None
+        self._pending_undo: Optional[Tuple[Account, int, float]] = None
+        self._showing_undo_status = False
         self._type_ahead = ""
         self._type_ahead_time = 0.0
 
@@ -1022,7 +1262,20 @@ class PopupWindow(Gtk.Window):
 
         outer.pack_start(self.header, False, False, 0)
 
-        self.code_list = CodeListArea(accounts, self._copy_and_close, self._reset_type_ahead)
+        self._row_menu = Gtk.Menu()
+        item_del = Gtk.MenuItem(label="Delete")
+        item_del.connect("activate", self._on_context_delete)
+        self._row_menu.append(item_del)
+        self._row_menu.show_all()
+        self._row_menu.connect("deactivate", self._on_context_menu_closed)
+
+        self.code_list = CodeListArea(
+            accounts,
+            self._copy_and_close,
+            self._reset_type_ahead,
+            on_delete=self._delete_account,
+            on_context_menu=self._show_row_context_menu,
+        )
         outer.pack_start(self.code_list, True, True, 0)
 
         self.footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1032,7 +1285,7 @@ class PopupWindow(Gtk.Window):
         self.countdown = CountdownStrip()
         self.footer.pack_start(self.countdown, False, False, 0)
 
-        # Status + quick QR camera scan button row
+        # Status + Undo + quick QR camera scan button row
         top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         top_row.set_margin_top(6)
         top_row.set_margin_bottom(4)
@@ -1045,6 +1298,16 @@ class PopupWindow(Gtk.Window):
         self.lbl_status.set_ellipsize(Pango.EllipsizeMode.END)
         set_status_class(self.lbl_status, "totp-muted")
         top_row.pack_start(self.lbl_status, True, True, 0)
+
+        self.btn_undo = Gtk.Button(label="Undo")
+        self.btn_undo.get_style_context().add_class("totp-undo-btn")
+        self.btn_undo.set_tooltip_text("Restore deleted account")
+        self.btn_undo.set_can_focus(True)
+        self.btn_undo.set_valign(Gtk.Align.CENTER)
+        self.btn_undo.set_size_request(44, 22)
+        self.btn_undo.set_no_show_all(True)
+        self.btn_undo.connect("clicked", lambda _b: self._undo_delete())
+        top_row.pack_start(self.btn_undo, False, False, 0)
 
         self.btn_qr_scan = _make_qr_scan_icon_button(
             lambda: self.pal,
@@ -1092,7 +1355,10 @@ class PopupWindow(Gtk.Window):
         apply_global_css(self.pal)
         self.code_list.pal = self.pal
         self.countdown.pal = self.pal
-        self._set_status("Add account", "totp-muted")
+        if self._showing_undo_status and self._pending_undo is not None:
+            self._set_status(f"Deleted {self._pending_undo[0].name}", "totp-muted")
+        else:
+            self._set_status("Add account", "totp-muted")
         self._da_import.queue_draw()
         self._da_export.queue_draw()
         self.btn_qr_scan.queue_draw()
@@ -1166,6 +1432,103 @@ class PopupWindow(Gtk.Window):
         if self.on_copied is not None:
             self.on_copied(name)
 
+    def _show_row_context_menu(self, acc: Account, event: Gdk.EventButton) -> None:
+        self._context_menu_account = acc
+        self._context_menu_open = True
+        self._row_menu.popup_at_pointer(event)
+
+    def _on_context_delete(self, _item) -> None:
+        target = self._context_menu_account
+        self._context_menu_account = None
+        if target is not None:
+            self._delete_account(target)
+
+    def _on_context_menu_closed(self, _menu) -> None:
+        # Leave _context_menu_account intact here because GTK fires deactivate
+        # before the MenuItem activate callback.
+        self._context_menu_open = False
+
+    def _delete_account(self, acc: Account) -> None:
+        try:
+            idx = self.accounts.index(acc)
+        except ValueError:
+            return
+        self.accounts.pop(idx)
+        try:
+            Store.save(self.accounts)
+        except OSError:
+            self.accounts.insert(idx, acc)
+            self._set_status("Could not save", "totp-err")
+            return
+
+        self._reset_type_ahead()
+        self.code_list.clear_copied_if_same(acc)
+        self.code_list.remove_reveal_state(acc)
+        self._pending_undo = (acc, idx, time.monotonic() + self.UNDO_DURATION)
+        self._showing_undo_status = True
+
+        if not self.accounts:
+            self.code_list.select_row(-1)
+        else:
+            self.code_list.select_row(min(idx, len(self.accounts) - 1))
+        self._layout_popup()
+        self._position_popup()
+        self._update_undo_ui()
+        self.code_list.queue_draw()
+        if self.accounts:
+            self.code_list.grab_focus()
+        else:
+            self.tb_key.grab_focus()
+
+    def _undo_delete(self) -> None:
+        if self._pending_undo is None:
+            return
+        acc, insert_at, _exp = self._pending_undo
+        if Store.has(self.accounts, acc.name):
+            self._clear_undo_state(False)
+            self._set_status(f"'{acc.name}' already exists", "totp-err")
+            return
+        insert_at = max(0, min(insert_at, len(self.accounts)))
+        self.accounts.insert(insert_at, acc)
+        try:
+            Store.save(self.accounts)
+        except OSError:
+            self.accounts.pop(insert_at)
+            self._set_status("Could not save", "totp-err")
+            return
+
+        self._reset_type_ahead()
+        self._clear_undo_state(False)
+        self._layout_popup()
+        self._position_popup()
+        self._update_codes()
+        if len(self.accounts) == 1:
+            self.countdown.reset()
+        self.code_list.select_row(insert_at)
+        self.code_list.grab_focus()
+        self._set_status(f"Restored {acc.name}", "totp-ok")
+
+    def _clear_undo_state(self, reset_status: bool) -> None:
+        self._pending_undo = None
+        self.btn_undo.hide()
+        if reset_status or self._showing_undo_status:
+            self._showing_undo_status = False
+            if reset_status:
+                self._set_status("Add account", "totp-muted")
+
+    def _update_undo_ui(self) -> None:
+        if self._pending_undo is not None and time.monotonic() < self._pending_undo[2]:
+            acc = self._pending_undo[0]
+            self.btn_undo.show()
+            self._showing_undo_status = True
+            self._set_status(f"Deleted {acc.name}", "totp-muted")
+        else:
+            self._clear_undo_state(self._showing_undo_status)
+
+    def _check_undo_expired(self) -> None:
+        if self._pending_undo is not None and time.monotonic() >= self._pending_undo[2]:
+            self._clear_undo_state(self._showing_undo_status)
+
     def _add_account(self) -> None:
         name = self.tb_name.get_text().strip()
         key = Totp.normalize(self.tb_key.get_text())
@@ -1188,6 +1551,7 @@ class PopupWindow(Gtk.Window):
             self._set_status("Could not save", "totp-err")
             return
 
+        self._clear_undo_state(False)
         self.tb_name.set_text("")
         self.tb_key.set_text("")
         self._layout_popup()
@@ -1218,6 +1582,8 @@ class PopupWindow(Gtk.Window):
             return False
         self._update_codes()
         self.code_list.check_copy_expired()
+        self.code_list.tick_animation()
+        self._check_undo_expired()
         if self.accounts:
             self.countdown.tick()
         return True
@@ -1226,6 +1592,8 @@ class PopupWindow(Gtk.Window):
         if not self.get_visible():
             self._prev_x11_window = X11Focus.get_active_window()
         self._reset_type_ahead()
+        self._check_undo_expired()
+        self._showing_undo_status = False
         self._set_status("Add account", "totp-muted")
         self._layout_popup()
         self._update_codes()
@@ -1235,6 +1603,7 @@ class PopupWindow(Gtk.Window):
         self.show_all()
         if not self.accounts:
             self.countdown.hide()
+        self._update_undo_ui()
         self._position_popup()
         self.present()
         if not self.accounts:
@@ -1248,6 +1617,11 @@ class PopupWindow(Gtk.Window):
 
     def hide_popup(self, restore_focus: bool = False) -> None:
         self._reset_type_ahead()
+        self.code_list.reset_hover()
+        if self._context_menu_open:
+            self._row_menu.popdown()
+            self._context_menu_open = False
+        self._context_menu_account = None
         if self._timer_id != 0:
             GLib.source_remove(self._timer_id)
             self._timer_id = 0
@@ -1289,7 +1663,7 @@ class PopupWindow(Gtk.Window):
 
         def check() -> bool:
             self._focus_out_timer_id = 0
-            if self.get_visible() and not self.is_active():
+            if not self._context_menu_open and self.get_visible() and not self.is_active():
                 self.hide_popup(False)
             return False
 

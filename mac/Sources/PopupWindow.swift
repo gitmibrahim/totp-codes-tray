@@ -205,6 +205,73 @@ final class QrScanIconButton: NSButton {
     }
 }
 
+final class UndoLinkButton: NSButton {
+    private var hovering = false
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHidden }
+
+    init(title: String, target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        self.title = title
+        self.toolTip = "Restore deleted account"
+        self.target = target
+        self.action = action
+        self.isBordered = false
+        self.setButtonType(.momentaryChange)
+    }
+
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
+
+    override func keyDown(with event: NSEvent) {
+        if isEnabled && (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
+            sendAction(action, to: target)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let pal = Palette.current
+        if hovering {
+            let bgPath = NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3)
+            pal.sel.setFill()
+            bgPath.fill()
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: pal.blue,
+        ]
+        let s = title as NSString
+        let sz = s.size(withAttributes: attrs)
+        s.draw(at: NSPoint(x: (bounds.width - sz.width) / 2.0, y: (bounds.height - sz.height) / 2.0), withAttributes: attrs)
+
+        if window?.firstResponder === self {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 3, yRadius: 3)
+            ring.lineWidth = 1.5
+            let pattern: [CGFloat] = [2, 2]
+            ring.setLineDash(pattern, count: 2, phase: 0)
+            pal.blue.setStroke()
+            ring.stroke()
+        }
+    }
+}
+
 // MARK: - Owner-Drawn Code List
 
 final class CodeListView: NSView {
@@ -212,22 +279,135 @@ final class CodeListView: NSView {
     static let rowH: CGFloat = 62
     private static let copiedIconDuration: TimeInterval = 5.0
     private static let copiedIconSize: CGFloat = 20
+    private static let deleteIconSize: CGFloat = 20
+    private static let iconGap: CGFloat = 6
+    private static let iconRightMargin: CGFloat = 14
+    private static let hoverAnimSec: TimeInterval = 0.18
 
     var accountsProvider: () -> [Account]
     var onActivate: (Account) -> Void
+    var onDelete: ((Account) -> Void)?
+    var onContextMenu: ((Account, NSEvent) -> Void)?
     var onUserClick: (() -> Void)?
     var selected: Int = -1
     var scrollOffset: CGFloat = 0
+    private(set) var isContextMenuOpen = false
     private var tracking: NSTrackingArea?
     private weak var copiedAccount: Account?
     private var copiedUntil: TimeInterval = 0
+    private weak var hoveredAccount: Account?
+    private var hoverOnDelete = false
+    private var reveal: [ObjectIdentifier: CGFloat] = [:]
+    private var lastAnimTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var lastPointer: NSPoint?
     private lazy var copiedIconLight: NSImage = Art.clipboardImage(size: Int(Self.copiedIconSize), darkBackground: true)
     private lazy var copiedIconDark: NSImage = Art.clipboardImage(size: Int(Self.copiedIconSize), darkBackground: false)
+
+    func setContextMenuOpen(_ open: Bool) {
+        isContextMenuOpen = open
+    }
 
     func markCopied(_ acc: Account) {
         copiedAccount = acc
         copiedUntil = ProcessInfo.processInfo.systemUptime + Self.copiedIconDuration
         needsDisplay = true
+    }
+
+    func clearCopiedIfSame(_ acc: Account) {
+        if let c = copiedAccount, c === acc {
+            copiedAccount = nil
+            copiedUntil = 0
+            needsDisplay = true
+        }
+    }
+
+    func removeRevealState(_ acc: Account) {
+        var changed = reveal.removeValue(forKey: ObjectIdentifier(acc)) != nil
+        if let h = hoveredAccount, h === acc {
+            hoveredAccount = nil
+            hoverOnDelete = false
+            toolTip = nil
+            changed = true
+        }
+        if changed { needsDisplay = true }
+    }
+
+    func resetHover() {
+        guard hoveredAccount != nil || hoverOnDelete else { return }
+        hoveredAccount = nil
+        hoverOnDelete = false
+        lastPointer = nil
+        toolTip = nil
+        NSCursor.arrow.set()
+        needsDisplay = true
+    }
+
+    private static func easeOutCubic(_ t: CGFloat) -> CGFloat {
+        let inv = 1.0 - t
+        return 1.0 - inv * inv * inv
+    }
+
+    private func trashHitContains(point p: NSPoint, rowY: CGFloat) -> Bool {
+        let hx0 = Self.rowW - Self.iconRightMargin - Self.deleteIconSize - 6
+        let hy0 = rowY + (Self.rowH - 32) / 2.0
+        return p.x >= hx0 && p.x <= hx0 + Self.deleteIconSize + 12 && p.y >= hy0 && p.y <= hy0 + 32
+    }
+
+    private func updateHoverAt(_ p: NSPoint) {
+        lastPointer = p
+        let accs = accountsProvider()
+        let idx = Int((p.y + scrollOffset) / Self.rowH)
+        let nextAcc: Account? = (idx >= 0 && idx < accs.count) ? accs[idx] : nil
+        let nextDel: Bool = (nextAcc != nil) && trashHitContains(point: p, rowY: CGFloat(idx) * Self.rowH - scrollOffset)
+        let changed = (nextAcc !== hoveredAccount) || (nextDel != hoverOnDelete)
+        hoveredAccount = nextAcc
+        hoverOnDelete = nextDel
+        if nextAcc != nil {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+        toolTip = nextDel ? "Delete account" : nil
+        if changed { needsDisplay = true }
+    }
+
+    func tickAnimation() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var dt = now - lastAnimTime
+        lastAnimTime = now
+        if dt <= 0 || dt > 0.25 { dt = 0.045 }
+        let step = CGFloat(dt / Self.hoverAnimSec)
+        var changed = false
+        let targetId = hoveredAccount.map { ObjectIdentifier($0) }
+        if let tid = targetId, reveal[tid] == nil {
+            reveal[tid] = 0
+        }
+        if !reveal.isEmpty {
+            let liveIds = Set(accountsProvider().map { ObjectIdentifier($0) })
+            for key in Array(reveal.keys) {
+                if !liveIds.contains(key) {
+                    reveal.removeValue(forKey: key)
+                    changed = true
+                    continue
+                }
+                let cur = reveal[key] ?? 0
+                if key == targetId {
+                    if cur < 1.0 {
+                        reveal[key] = min(1.0, cur + step)
+                        changed = true
+                    }
+                } else {
+                    let nxt = cur - step
+                    if nxt <= 0 {
+                        reveal.removeValue(forKey: key)
+                    } else {
+                        reveal[key] = nxt
+                    }
+                    changed = true
+                }
+            }
+        }
+        if changed { needsDisplay = true }
     }
 
     func checkCopyExpired() {
@@ -306,17 +486,11 @@ final class CodeListView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        let idx = Int((p.y + scrollOffset) / Self.rowH)
-        let count = accountsProvider().count
-        if idx >= 0 && idx < count {
-            NSCursor.pointingHand.set()
-        } else {
-            NSCursor.arrow.set()
-        }
+        updateHoverAt(p)
     }
 
     override func mouseExited(with event: NSEvent) {
-        NSCursor.arrow.set()
+        resetHover()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -324,10 +498,28 @@ final class CodeListView: NSView {
         let accs = accountsProvider()
         let idx = Int((p.y + scrollOffset) / Self.rowH)
         if idx >= 0 && idx < accs.count {
+            let acc = accs[idx]
+            if trashHitContains(point: p, rowY: CGFloat(idx) * Self.rowH - scrollOffset) {
+                onUserClick?()
+                onDelete?(acc)
+                return
+            }
             onUserClick?()
             window?.makeFirstResponder(self)
             selectRow(idx)
             activateSelected()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let accs = accountsProvider()
+        let idx = Int((p.y + scrollOffset) / Self.rowH)
+        if idx >= 0 && idx < accs.count {
+            onUserClick?()
+            window?.makeFirstResponder(self)
+            selectRow(idx)
+            onContextMenu?(accs[idx], event)
         }
     }
 
@@ -336,7 +528,39 @@ final class CodeListView: NSView {
         let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 18.0
         scrollOffset -= delta
         clampScroll()
+        if let p = lastPointer {
+            updateHoverAt(p)
+        }
         needsDisplay = true
+    }
+
+    private static func drawTrashIcon(x: CGFloat, y: CGFloat, size: CGFloat, color: NSColor, alpha: CGFloat) {
+        let cx = x + size / 2.0
+        let cy = y + size / 2.0
+        color.withAlphaComponent(alpha).setStroke()
+        let p = NSBezierPath()
+        p.lineWidth = 1.6
+        p.lineCapStyle = .round
+        p.lineJoinStyle = .round
+        // Lid handle
+        p.move(to: NSPoint(x: cx - 2.5, y: cy - 4.0))
+        p.line(to: NSPoint(x: cx - 2.5, y: cy - 6.5))
+        p.line(to: NSPoint(x: cx + 2.5, y: cy - 6.5))
+        p.line(to: NSPoint(x: cx + 2.5, y: cy - 4.0))
+        // Lid line
+        p.move(to: NSPoint(x: cx - 6.0, y: cy - 4.0))
+        p.line(to: NSPoint(x: cx + 6.0, y: cy - 4.0))
+        // Tapered bin body
+        p.move(to: NSPoint(x: cx - 4.5, y: cy - 4.0))
+        p.line(to: NSPoint(x: cx - 3.8, y: cy + 6.0))
+        p.line(to: NSPoint(x: cx + 3.8, y: cy + 6.0))
+        p.line(to: NSPoint(x: cx + 4.5, y: cy - 4.0))
+        // Inner ribs
+        p.move(to: NSPoint(x: cx - 1.6, y: cy - 1.2))
+        p.line(to: NSPoint(x: cx - 1.6, y: cy + 3.6))
+        p.move(to: NSPoint(x: cx + 1.6, y: cy - 1.2))
+        p.line(to: NSPoint(x: cx + 1.6, y: cy + 3.6))
+        p.stroke()
     }
 
     private static func groupCode(_ code: String) -> String {
@@ -392,17 +616,21 @@ final class CodeListView: NSView {
         }
         let bgRGB = pal.bg.usingColorSpace(.sRGB) ?? pal.bg
         let darkBg = (0.299 * bgRGB.redComponent + 0.587 * bgRGB.greenComponent + 0.114 * bgRGB.blueComponent) < 0.5
+        let trashBaseX = bounds.width - Self.iconRightMargin - Self.deleteIconSize
 
         for (i, acc) in accs.enumerated() {
             let y = CGFloat(i) * Self.rowH - scrollOffset
             if y + Self.rowH <= 0 || y >= bounds.height { continue }
 
             let isCopied = (copiedAccount != nil && acc === copiedAccount && now < copiedUntil)
+            let rawR = reveal[ObjectIdentifier(acc)] ?? 0
+            let r = Self.easeOutCubic(rawR)
+            let isHoveredRow = (hoveredAccount != nil && acc === hoveredAccount)
             let rowBg = (i == selected) ? pal.sel : (i % 2 == 0 ? pal.bg : pal.rowAlt)
             rowBg.setFill()
             NSRect(x: 0, y: y, width: bounds.width, height: Self.rowH).fill()
 
-            let nameRightPad: CGFloat = isCopied ? 56 : 30
+            let nameRightPad: CGFloat = 30 + (isCopied ? 26 : 0) + (26 * r).rounded()
             (acc.name as NSString).draw(
                 in: NSRect(x: 16, y: y + 8, width: bounds.width - nameRightPad, height: 18),
                 withAttributes: nameAttrs
@@ -413,13 +641,31 @@ final class CodeListView: NSView {
 
             if isCopied {
                 let icon = darkBg ? copiedIconLight : copiedIconDark
+                let clipX = trashBaseX - (Self.deleteIconSize + Self.iconGap) * r
                 let iconRect = NSRect(
-                    x: bounds.width - 14 - Self.copiedIconSize,
+                    x: clipX,
                     y: y + (Self.rowH - Self.copiedIconSize) / 2.0,
                     width: Self.copiedIconSize,
                     height: Self.copiedIconSize
                 )
                 icon.draw(in: iconRect)
+            }
+
+            if r > 0.01 {
+                let trashX = trashBaseX + (1.0 - r) * 6.0
+                let trashY = y + (Self.rowH - Self.deleteIconSize) / 2.0
+                if isHoveredRow && hoverOnDelete {
+                    let pillRect = NSRect(
+                        x: trashX - 4,
+                        y: trashY - 4,
+                        width: Self.deleteIconSize + 8,
+                        height: Self.deleteIconSize + 8
+                    )
+                    pal.red.withAlphaComponent(0.14 * r).setFill()
+                    NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4).fill()
+                }
+                let iconCol = (isHoveredRow && hoverOnDelete) ? pal.red : pal.muted
+                Self.drawTrashIcon(x: trashX, y: trashY, size: Self.deleteIconSize, color: iconCol, alpha: r)
             }
 
             if i < accs.count - 1 {
@@ -625,10 +871,14 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private static let emptyH: CGFloat = 70
     private static let footerBaseH: CGFloat = 80
     private static let typeAheadTimeout: TimeInterval = 1.0
+    private static let undoDuration: TimeInterval = 6.0
 
     let panel: TotpPanel
+    private weak var lastAnchorButton: NSStatusBarButton?
     private var typeAhead: String = ""
     private var typeAheadTime: TimeInterval = 0
+    private var pendingUndo: (account: Account, index: Int, expiresAt: TimeInterval)?
+    private var showingUndoStatus = false
     private let rootView = FlippedView()
     private let headerView = FlippedView()
     private let headerDivider = FlippedView()
@@ -639,6 +889,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private let btnImport: HeaderActionButton
     private let btnExport: HeaderActionButton
     private let btnUpdate: SolidButton
+    private let btnUndo: UndoLinkButton
     private let btnQrScan: QrScanIconButton
     private let lblStatus: NSTextField
     private let tbName = NSTextField()
@@ -697,14 +948,22 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         btnImport = HeaderActionButton(kind: .importGlyph, title: "Import", tooltip: "Import accounts (URL or QR code)...", target: nil, action: nil)
         btnExport = HeaderActionButton(kind: .exportGlyph, title: "Export", tooltip: "Export accounts...", target: nil, action: nil)
         btnUpdate = SolidButton(title: "Update", target: nil, action: nil)
+        btnUndo = UndoLinkButton(title: "Undo", target: nil, action: nil)
         btnQrScan = QrScanIconButton(tooltip: "Scan QR code with camera", target: nil, action: nil)
         lblStatus = makeLabel("Add account", font: .systemFont(ofSize: 12), color: Palette.current.muted)
+        lblStatus.lineBreakMode = .byTruncatingTail
         btnAdd = SolidButton(title: "Add", target: nil, action: nil)
 
         super.init()
 
         copyClosure = { [weak self] acc in
             self?.copyAndClose(acc)
+        }
+        listView.onDelete = { [weak self] acc in
+            self?.deleteAccount(acc)
+        }
+        listView.onContextMenu = { [weak self] acc, event in
+            self?.showRowContextMenu(for: acc, event: event)
         }
         listView.onUserClick = { [weak self] in
             self?.resetTypeAhead()
@@ -715,6 +974,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         btnUpdate.target = self; btnUpdate.action = #selector(updateClicked)
         btnUpdate.toolTip = "Install available update..."
         btnUpdate.isHidden = true
+        btnUndo.target = self; btnUndo.action = #selector(undoClicked)
+        btnUndo.isHidden = true
         btnQrScan.target = self; btnQrScan.action = #selector(cameraClicked)
         btnAdd.target = self; btnAdd.action = #selector(addAccount)
 
@@ -739,6 +1000,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         footerView.addSubview(footerDivider)
         footerView.addSubview(countdownView)
         footerView.addSubview(lblStatus)
+        footerView.addSubview(btnUndo)
         footerView.addSubview(btnQrScan)
         footerView.addSubview(tbName)
         footerView.addSubview(tbKey)
@@ -773,6 +1035,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         tbKey.backgroundColor = pal.inputBg
         btnImport.needsDisplay = true
         btnExport.needsDisplay = true
+        btnUndo.needsDisplay = true
         btnQrScan.needsDisplay = true
         listView.needsDisplay = true
         countdownView.needsDisplay = true
@@ -831,7 +1094,15 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             footerDivider.frame = NSRect(x: 0, y: 0, width: w, height: 1)
         }
 
-        lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 50, height: 18)
+        let showUndo: Bool
+        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
+            showUndo = true
+        } else {
+            showUndo = false
+        }
+        btnUndo.isHidden = !showUndo
+        lblStatus.frame = NSRect(x: 10, y: y + 10, width: showUndo ? (w - 96) : (w - 50), height: 18)
+        btnUndo.frame = NSRect(x: w - 36 - 4 - 44, y: y + 8, width: 44, height: 22)
         btnQrScan.frame = NSRect(x: w - 36, y: y + 6, width: 26, height: 26)
 
         let addY = y + 38
@@ -897,13 +1168,17 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     }
 
     func show(anchorButton: NSStatusBarButton?) {
+        lastAnchorButton = anchorButton
         if !panel.isVisible {
             FocusTracker.capture()
         }
         resetTypeAhead()
+        checkUndoExpired()
+        showingUndoStatus = false
         lblStatus.stringValue = "Add account"
         lblStatus.textColor = Palette.current.muted
         layoutPopup()
+        updateUndoUI()
         updateCodes()
         listView.checkCopyExpired()
         listView.needsDisplay = true
@@ -933,6 +1208,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
 
     func hide(restoreFocus: Bool = false) {
         resetTypeAhead()
+        listView.resetHover()
         timer?.invalidate()
         timer = nil
         removeClickMonitor()
@@ -983,6 +1259,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         }
         updateCodes()
         listView.checkCopyExpired()
+        listView.tickAnimation()
+        checkUndoExpired()
         if !accountsProvider().isEmpty {
             countdownView.tick()
         }
@@ -991,7 +1269,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private func installClickMonitor() {
         removeClickMonitor()
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self = self, self.panel.isVisible else { return }
+            guard let self = self, self.panel.isVisible, !self.listView.isContextMenuOpen else { return }
             let mouse = NSEvent.mouseLocation
             if !self.panel.frame.contains(mouse) {
                 self.hide(restoreFocus: false)
@@ -1009,6 +1287,122 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private func setStatus(_ msg: String, color: NSColor) {
         lblStatus.stringValue = msg
         lblStatus.textColor = color
+    }
+
+    private func showRowContextMenu(for acc: Account, event: NSEvent) {
+        let menu = NSMenu()
+        let delItem = NSMenuItem(title: "Delete", action: #selector(contextDeleteClicked(_:)), keyEquivalent: "")
+        delItem.target = self
+        delItem.representedObject = acc
+        menu.addItem(delItem)
+        listView.setContextMenuOpen(true)
+        NSMenu.popUpContextMenu(menu, with: event, for: listView)
+        listView.setContextMenuOpen(false)
+    }
+
+    @objc private func contextDeleteClicked(_ sender: NSMenuItem) {
+        guard let acc = sender.representedObject as? Account else { return }
+        deleteAccount(acc)
+    }
+
+    @objc private func undoClicked() {
+        undoDelete()
+    }
+
+    private func deleteAccount(_ acc: Account) {
+        var accs = accountsProvider()
+        guard let idx = accs.firstIndex(where: { $0 === acc }) else { return }
+        accs.remove(at: idx)
+        do {
+            try onAccountsChanged(accs)
+        } catch {
+            setStatus("Could not save", color: Palette.current.red)
+            return
+        }
+        resetTypeAhead()
+        listView.clearCopiedIfSame(acc)
+        listView.removeRevealState(acc)
+        pendingUndo = (account: acc, index: idx, expiresAt: ProcessInfo.processInfo.systemUptime + Self.undoDuration)
+        showingUndoStatus = true
+
+        if accs.isEmpty {
+            listView.selectRow(-1)
+        } else {
+            listView.selectRow(min(idx, accs.count - 1))
+        }
+        layoutPopup()
+        positionPopup(anchorButton: lastAnchorButton)
+        updateUndoUI()
+        listView.needsDisplay = true
+        if accs.isEmpty {
+            panel.makeFirstResponder(tbKey)
+        } else {
+            panel.makeFirstResponder(listView)
+        }
+    }
+
+    private func undoDelete() {
+        guard let pending = pendingUndo else { return }
+        var accs = accountsProvider()
+        let pal = Palette.current
+        if Store.has(accs, name: pending.account.name) {
+            clearUndoState(resetStatus: false)
+            setStatus("'\(pending.account.name)' already exists", color: pal.red)
+            return
+        }
+        let insertAt = max(0, min(pending.index, accs.count))
+        accs.insert(pending.account, at: insertAt)
+        do {
+            try onAccountsChanged(accs)
+        } catch {
+            setStatus("Could not save", color: pal.red)
+            return
+        }
+        resetTypeAhead()
+        clearUndoState(resetStatus: false)
+        layoutPopup()
+        positionPopup(anchorButton: lastAnchorButton)
+        updateCodes()
+        if accs.count == 1 {
+            countdownView.reset()
+        }
+        listView.selectRow(insertAt)
+        panel.makeFirstResponder(listView)
+        setStatus("Restored \(pending.account.name)", color: pal.green)
+    }
+
+    private func clearUndoState(resetStatus: Bool) {
+        pendingUndo = nil
+        btnUndo.isHidden = true
+        let w = CodeListView.rowW
+        let y: CGFloat = accountsProvider().isEmpty ? 0 : CountdownStripView.stripH
+        lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 50, height: 18)
+        if resetStatus || showingUndoStatus {
+            showingUndoStatus = false
+            if resetStatus {
+                setStatus("Add account", color: Palette.current.muted)
+            }
+        }
+    }
+
+    private func updateUndoUI() {
+        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
+            let w = CodeListView.rowW
+            let y: CGFloat = accountsProvider().isEmpty ? 0 : CountdownStripView.stripH
+            btnUndo.isHidden = false
+            lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 96, height: 18)
+            btnUndo.frame = NSRect(x: w - 36 - 4 - 44, y: y + 8, width: 44, height: 22)
+            showingUndoStatus = true
+            setStatus("Deleted \(pending.account.name)", color: Palette.current.muted)
+        } else {
+            clearUndoState(resetStatus: showingUndoStatus)
+        }
+    }
+
+    private func checkUndoExpired() {
+        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime >= pending.expiresAt {
+            clearUndoState(resetStatus: showingUndoStatus)
+        }
     }
 
     @objc private func addAccount() {
@@ -1036,9 +1430,11 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             setStatus("Could not save", color: pal.red)
             return
         }
+        clearUndoState(resetStatus: false)
         tbName.stringValue = ""
         tbKey.stringValue = ""
         layoutPopup()
+        positionPopup(anchorButton: lastAnchorButton)
         updateCodes()
         if accs.count == 1 {
             countdownView.reset()

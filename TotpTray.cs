@@ -2428,6 +2428,10 @@ class CodeList : Panel
     public const int RowH = 62;
     const double CopiedIconDurationSec = 5.0;
     const int CopiedIconSize = 20;
+    const int DeleteIconSize = 20;
+    const int IconGap = 6;
+    const int IconRightMargin = 14;
+    const double HoverAnimSec = 0.18;
     static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     static readonly TextFormatFlags LeftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -2436,11 +2440,19 @@ class CodeList : Panel
     public int Selected = -1;
     public Palette Pal = Palette.Light;
     public event Action<Account> RowActivated;
+    public event Action<Account> DeleteRequested;
+    public event Action<Account, Point> RowContextMenuRequested;
     public event Action<char> KeyCharTyped;
     public event Action UserClicked;
     int scrollOffset = 0;
     Account copiedAccount;
     double copiedUntil = 0.0;
+    Account hoveredAccount;
+    bool hoverOnDelete;
+    readonly Dictionary<Account, float> reveal = new Dictionary<Account, float>();
+    double lastAnimTime = NowSeconds();
+    readonly ToolTip deleteTip = new ToolTip();
+    bool deleteTipShown;
     Bitmap copiedIconDark;
     Bitmap copiedIconLight;
 
@@ -2449,6 +2461,116 @@ class CodeList : Panel
         copiedAccount = a;
         copiedUntil = NowSeconds() + CopiedIconDurationSec;
         Invalidate();
+    }
+
+    public void ClearCopiedIfSame(Account a)
+    {
+        if (copiedAccount != null && object.ReferenceEquals(copiedAccount, a))
+        {
+            copiedAccount = null;
+            copiedUntil = 0.0;
+            Invalidate();
+        }
+    }
+
+    public void RemoveRevealState(Account a)
+    {
+        bool changed = false;
+        if (a != null && reveal.Remove(a)) changed = true;
+        if (hoveredAccount != null && object.ReferenceEquals(hoveredAccount, a))
+        {
+            hoveredAccount = null;
+            hoverOnDelete = false;
+            SetDeleteTooltip(false);
+            changed = true;
+        }
+        if (changed) Invalidate();
+    }
+
+    public void ResetHover()
+    {
+        if (hoveredAccount == null && !hoverOnDelete) return;
+        hoveredAccount = null;
+        hoverOnDelete = false;
+        SetDeleteTooltip(false);
+        Cursor = Cursors.Default;
+        Invalidate();
+    }
+
+    void SetDeleteTooltip(bool show)
+    {
+        if (show == deleteTipShown) return;
+        deleteTipShown = show;
+        try { deleteTip.SetToolTip(this, show ? "Delete account" : null); }
+        catch (ObjectDisposedException) { }
+    }
+
+    static float EaseOutCubic(float t)
+    {
+        float inv = 1f - t;
+        return 1f - inv * inv * inv;
+    }
+
+    static Rectangle TrashIconRect(int rowY)
+    {
+        return new Rectangle(
+            RowW - IconRightMargin - DeleteIconSize,
+            rowY + (RowH - DeleteIconSize) / 2,
+            DeleteIconSize,
+            DeleteIconSize);
+    }
+
+    static Rectangle TrashHitRect(int rowY)
+    {
+        return new Rectangle(
+            RowW - IconRightMargin - DeleteIconSize - 6,
+            rowY + (RowH - 32) / 2,
+            DeleteIconSize + 12,
+            32);
+    }
+
+    public void TickAnimation()
+    {
+        double now = NowSeconds();
+        double dt = now - lastAnimTime;
+        lastAnimTime = now;
+        if (dt <= 0.0 || dt > 0.25) dt = 0.045;
+        float step = (float)(dt / HoverAnimSec);
+        bool changed = false;
+
+        if (hoveredAccount != null && !reveal.ContainsKey(hoveredAccount))
+            reveal[hoveredAccount] = 0f;
+
+        if (reveal.Count > 0)
+        {
+            List<Account> keys = new List<Account>(reveal.Keys);
+            for (int k = 0; k < keys.Count; k++)
+            {
+                Account acc = keys[k];
+                float cur = reveal[acc];
+                bool isTarget = hoveredAccount != null && object.ReferenceEquals(acc, hoveredAccount);
+                if (isTarget)
+                {
+                    if (cur < 1f)
+                    {
+                        float nxt = cur + step;
+                        reveal[acc] = nxt >= 1f ? 1f : nxt;
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    float nxt = cur - step;
+                    if (nxt <= 0f)
+                        reveal.Remove(acc);
+                    else
+                        reveal[acc] = nxt;
+                    changed = true;
+                }
+            }
+        }
+
+        if (changed) Invalidate();
     }
 
     public void CheckCopyExpired()
@@ -2486,6 +2608,7 @@ class CodeList : Panel
         {
             if (copiedIconDark != null) { copiedIconDark.Dispose(); copiedIconDark = null; }
             if (copiedIconLight != null) { copiedIconLight.Dispose(); copiedIconLight = null; }
+            deleteTip.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -2539,21 +2662,50 @@ class CodeList : Panel
         if (Selected >= 0 && Selected < Items.Count && RowActivated != null) RowActivated(Items[Selected]);
     }
 
+    void UpdateHoverAt(Point p)
+    {
+        int i = (p.Y + scrollOffset) / RowH;
+        Account nextAcc = (i >= 0 && i < Items.Count) ? Items[i] : null;
+        bool nextDel = nextAcc != null && TrashHitRect(i * RowH - scrollOffset).Contains(p);
+        bool changed = !object.ReferenceEquals(hoveredAccount, nextAcc) || hoverOnDelete != nextDel;
+        hoveredAccount = nextAcc;
+        hoverOnDelete = nextDel;
+        Cursor = nextAcc != null ? Cursors.Hand : Cursors.Default;
+        SetDeleteTooltip(nextDel);
+        if (changed) Invalidate();
+    }
+
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
         if (MaxScroll() <= 0) return;
         scrollOffset += (e.Delta > 0) ? -RowH : RowH;
         ClampScroll();
+        UpdateHoverAt(PointToClient(Cursor.Position));
         Invalidate();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button != MouseButtons.Left) return;
         int i = (e.Y + scrollOffset) / RowH;
         if (i < 0 || i >= Items.Count) return;
+        if (e.Button == MouseButtons.Right)
+        {
+            if (UserClicked != null) UserClicked();
+            Focus();
+            SelectRow(i);
+            if (RowContextMenuRequested != null)
+                RowContextMenuRequested(Items[i], PointToScreen(e.Location));
+            return;
+        }
+        if (e.Button != MouseButtons.Left) return;
+        if (TrashHitRect(i * RowH - scrollOffset).Contains(e.Location))
+        {
+            if (UserClicked != null) UserClicked();
+            if (DeleteRequested != null) DeleteRequested(Items[i]);
+            return;
+        }
         if (UserClicked != null) UserClicked();
         Focus();
         SelectRow(i);
@@ -2574,13 +2726,70 @@ class CodeList : Panel
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        int i = (e.Y + scrollOffset) / RowH;
-        Cursor = (i >= 0 && i < Items.Count) ? Cursors.Hand : Cursors.Default;
+        UpdateHoverAt(e.Location);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        ResetHover();
     }
 
     static string Group(string code)
     {
         return code.Length == 6 ? code.Substring(0, 3) + " " + code.Substring(3) : code;
+    }
+
+    static void DrawTrashIcon(Graphics g, float x, float y, float size, Color color)
+    {
+        float cx = x + size / 2f;
+        float cy = y + size / 2f;
+        SmoothingMode prev = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (Pen p = new Pen(color, 1.6f))
+        {
+            p.StartCap = LineCap.Round;
+            p.EndCap = LineCap.Round;
+            p.LineJoin = LineJoin.Round;
+            // Lid handle
+            g.DrawLines(p, new PointF[] {
+                new PointF(cx - 2.5f, cy - 4f),
+                new PointF(cx - 2.5f, cy - 6.5f),
+                new PointF(cx + 2.5f, cy - 6.5f),
+                new PointF(cx + 2.5f, cy - 4f)
+            });
+            // Lid line
+            g.DrawLine(p, cx - 6f, cy - 4f, cx + 6f, cy - 4f);
+            // Tapered bin body
+            g.DrawLines(p, new PointF[] {
+                new PointF(cx - 4.5f, cy - 4f),
+                new PointF(cx - 3.8f, cy + 6f),
+                new PointF(cx + 3.8f, cy + 6f),
+                new PointF(cx + 4.5f, cy - 4f)
+            });
+            // Inner ribs
+            g.DrawLine(p, cx - 1.6f, cy - 1.2f, cx - 1.6f, cy + 3.6f);
+            g.DrawLine(p, cx + 1.6f, cy - 1.2f, cx + 1.6f, cy + 3.6f);
+        }
+        g.SmoothingMode = prev;
+    }
+
+    static void FillRoundedRect(Graphics g, RectangleF r, float radius, Color color)
+    {
+        float d = radius * 2f;
+        using (GraphicsPath path = new GraphicsPath())
+        {
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            SmoothingMode prev = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush b = new SolidBrush(color))
+                g.FillPath(b, path);
+            g.SmoothingMode = prev;
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -2602,16 +2811,22 @@ class CodeList : Panel
             copiedUntil = 0.0;
         }
         bool darkBg = Pal.Bg.GetBrightness() < 0.5f;
+        int trashBaseX = RowW - IconRightMargin - DeleteIconSize;
         for (int i = 0; i < Items.Count; i++)
         {
             Account a = Items[i];
             int y = i * RowH - scrollOffset;
             if (y + RowH <= 0 || y >= Height) continue;
             bool isCopied = copiedAccount != null && object.ReferenceEquals(a, copiedAccount) && now < copiedUntil;
+            float rawR = 0f;
+            reveal.TryGetValue(a, out rawR);
+            float r = EaseOutCubic(rawR);
+            bool isHoveredRow = hoveredAccount != null && object.ReferenceEquals(a, hoveredAccount);
+
             Color bg = (i == Selected) ? Pal.Sel : ((i % 2 == 0) ? Pal.Bg : Pal.RowAlt);
             using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, 0, y, RowW, RowH);
 
-            int nameRightPad = isCopied ? 56 : 30;
+            int nameRightPad = 30 + (isCopied ? 26 : 0) + (int)Math.Round(26f * r);
             TextRenderer.DrawText(g, a.Name, Fonts.Name, new Rectangle(16, y + 6, RowW - nameRightPad, 22), Pal.Name,
                 LeftFlags | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, a.Hmac == null ? "invalid key" : Group(a.Code), Fonts.Code,
@@ -2620,7 +2835,26 @@ class CodeList : Panel
             if (isCopied)
             {
                 Bitmap icon = GetCopiedIcon(darkBg);
-                g.DrawImageUnscaled(icon, RowW - 14 - CopiedIconSize, y + (RowH - CopiedIconSize) / 2);
+                float clipX = trashBaseX - (DeleteIconSize + IconGap) * r;
+                float clipY = y + (RowH - CopiedIconSize) / 2f;
+                if (r <= 0.001f || r >= 0.999f)
+                    g.DrawImageUnscaled(icon, (int)Math.Round(clipX), (int)Math.Round(clipY));
+                else
+                    g.DrawImage(icon, clipX, clipY, CopiedIconSize, CopiedIconSize);
+            }
+
+            if (r > 0.01f)
+            {
+                float trashX = trashBaseX + (1f - r) * 6f;
+                float trashY = y + (RowH - DeleteIconSize) / 2f;
+                int alpha = Math.Max(0, Math.Min(255, (int)Math.Round(255f * r)));
+                if (isHoveredRow && hoverOnDelete)
+                {
+                    RectangleF pill = new RectangleF(trashX - 4f, trashY - 4f, DeleteIconSize + 8f, DeleteIconSize + 8f);
+                    FillRoundedRect(g, pill, 4f, Color.FromArgb((int)Math.Round(36f * r), Pal.Red));
+                }
+                Color iconCol = Color.FromArgb(alpha, (isHoveredRow && hoverOnDelete) ? Pal.Red : Pal.Muted);
+                DrawTrashIcon(g, trashX, trashY, DeleteIconSize, iconCol);
             }
 
             if (i < Items.Count - 1)
@@ -3236,18 +3470,27 @@ class PopupForm : Form
     readonly TextBox tbName = new TextBox();
     readonly TextBox tbKey = new TextBox();
     readonly Button btnAdd = new Button();
+    readonly Button btnUndo = new Button();
     readonly Button btnQrScan = new Button();
     readonly Button btnImport = new Button();
     readonly Button btnExport = new Button();
     readonly Button btnUpdate = new Button();
+    readonly ContextMenuStrip rowMenu = new ContextMenuStrip();
     readonly ToolTip tip = new ToolTip();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly Win32.LowLevelMouseProc mouseProc;
     IntPtr mouseHook = IntPtr.Zero;
     const double TypeAheadTimeoutMs = 1000.0;
+    const double UndoDurationSec = 6.0;
     Palette pal = Palette.Light;
     IntPtr prevForeground = IntPtr.Zero;
     bool hasUpdate;
+    bool contextMenuOpen;
+    bool showingUndoStatus;
+    Account contextMenuAccount;
+    Account pendingUndoAccount;
+    int pendingUndoIndex = -1;
+    double pendingUndoUntil;
     string typeAhead = "";
     DateTime typeAheadTime = DateTime.MinValue;
 
@@ -3317,8 +3560,30 @@ class PopupForm : Form
         header.Controls.Add(btnExport);
         tip.SetToolTip(btnExport, "Export accounts...");
 
+        rowMenu.Items.Add("Delete", null, delegate
+        {
+            Account target = contextMenuAccount;
+            contextMenuAccount = null;
+            if (target != null) DeleteAccount(target);
+        });
+        rowMenu.Opening += delegate { contextMenuOpen = true; };
+        rowMenu.Closed += delegate
+        {
+            // Delay clearing so ToolStripItem.Click (which fires after Closed) still sees contextMenuAccount.
+            try
+            {
+                BeginInvoke(new MethodInvoker(delegate { contextMenuOpen = false; }));
+            }
+            catch (InvalidOperationException)
+            {
+                contextMenuOpen = false;
+            }
+        };
+
         list.Items = accounts;
         list.RowActivated += delegate(Account a) { CopyAndClose(a); };
+        list.DeleteRequested += DeleteAccount;
+        list.RowContextMenuRequested += ShowRowContextMenu;
         list.KeyCharTyped += HandleTypeAheadChar;
         list.UserClicked += ResetTypeAhead;
         list.TabIndex = 1;
@@ -3329,16 +3594,32 @@ class PopupForm : Form
         Controls.Add(footer);
 
         status.AutoSize = false;
+        status.AutoEllipsis = true;
         status.Font = Fonts.Small;
         status.SetBounds(10, 10, CodeList.RowW - 48, 20);
         footer.Controls.Add(status);
+
+        btnUndo.Text = "Undo";
+        btnUndo.Font = Fonts.Small;
+        btnUndo.FlatStyle = FlatStyle.Flat;
+        btnUndo.FlatAppearance.BorderSize = 0;
+        btnUndo.Cursor = Cursors.Hand;
+        btnUndo.TabStop = true;
+        btnUndo.TabIndex = 0;
+        btnUndo.Visible = false;
+        btnUndo.Paint += PaintFocusRing;
+        btnUndo.GotFocus += delegate { btnUndo.Invalidate(); };
+        btnUndo.LostFocus += delegate { btnUndo.Invalidate(); };
+        btnUndo.Click += delegate { UndoDelete(); };
+        footer.Controls.Add(btnUndo);
+        tip.SetToolTip(btnUndo, "Restore deleted account");
 
         btnQrScan.Text = "";
         btnQrScan.FlatStyle = FlatStyle.Flat;
         btnQrScan.FlatAppearance.BorderSize = 0;
         btnQrScan.Cursor = Cursors.Hand;
         btnQrScan.TabStop = true;
-        btnQrScan.TabIndex = 0;
+        btnQrScan.TabIndex = 1;
         btnQrScan.SetBounds(CodeList.RowW - 36, 6, 26, 26);
         btnQrScan.Paint += PaintQrScanIcon;
         btnQrScan.GotFocus += delegate { btnQrScan.Invalidate(); };
@@ -3347,8 +3628,8 @@ class PopupForm : Form
         footer.Controls.Add(btnQrScan);
         tip.SetToolTip(btnQrScan, "Scan QR code with camera");
 
-        ConfigureInput(tbName, "Name", 10, 88, 1);
-        ConfigureInput(tbKey, "Key", 104, 110, 2);
+        ConfigureInput(tbName, "Name", 10, 88, 2);
+        ConfigureInput(tbKey, "Key", 104, 110, 3);
 
         btnAdd.Text = "Add";
         btnAdd.Font = Fonts.Name;
@@ -3357,7 +3638,7 @@ class PopupForm : Form
         btnAdd.ForeColor = Color.White;
         btnAdd.Cursor = Cursors.Hand;
         btnAdd.TabStop = true;
-        btnAdd.TabIndex = 3;
+        btnAdd.TabIndex = 4;
         btnAdd.SetBounds(220, 39, 48, tbName.Height + 2);
         btnAdd.Paint += PaintFocusRing;
         btnAdd.GotFocus += delegate { btnAdd.Invalidate(); };
@@ -3370,10 +3651,12 @@ class PopupForm : Form
         {
             UpdateCodes();
             list.CheckCopyExpired();
+            list.TickAnimation();
+            CheckUndoExpired();
             footer.TickAnimation();
         };
 
-        Deactivate += delegate { if (Visible) HidePopup(false); };
+        Deactivate += delegate { if (!contextMenuOpen && Visible) HidePopup(false); };
 
         ApplyTheme();
         LayoutPopup();
@@ -3431,13 +3714,21 @@ class PopupForm : Form
         btnQrScan.FlatAppearance.MouseDownBackColor = pal.Sel;
         btnQrScan.ForeColor = pal.Blue;
         btnQrScan.Invalidate();
+        btnUndo.BackColor = pal.RowAlt;
+        btnUndo.FlatAppearance.MouseOverBackColor = pal.Sel;
+        btnUndo.FlatAppearance.MouseDownBackColor = pal.Sel;
+        btnUndo.ForeColor = pal.Blue;
+        btnUndo.Invalidate();
         header.BackColor = pal.RowAlt;
         btnUpdate.BackColor = pal.Blue;
         btnUpdate.ForeColor = Color.White;
         btnUpdate.Invalidate();
         list.Pal = pal;
         footer.Pal = pal;
-        SetStatus("Add account", false, false);
+        if (showingUndoStatus && pendingUndoAccount != null)
+            SetStatus("Deleted " + pendingUndoAccount.Name, false, false);
+        else
+            SetStatus("Add account", false, false);
         footer.Invalidate();
         list.Invalidate();
     }
@@ -3592,7 +3883,10 @@ class PopupForm : Form
         list.SetBounds(1, 1 + headerOff, totalW, listH);
         footer.ShowCountdown = hasAccounts;
         footer.SetBounds(1, 1 + headerOff + listH, totalW, footerH);
-        status.SetBounds(10, 10 + topOff, totalW - 48, 20);
+        bool showUndo = pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil;
+        btnUndo.Visible = showUndo;
+        status.SetBounds(10, 10 + topOff, showUndo ? (totalW - 96) : (totalW - 48), 20);
+        btnUndo.SetBounds(totalW - 36 - 4 - 44, 8 + topOff, 44, 22);
         btnQrScan.SetBounds(totalW - 36, 6 + topOff, 26, 26);
         tbName.SetBounds(10, 40 + topOff, 88, 24);
         tbKey.SetBounds(104, 40 + topOff, totalW - 168, 24);
@@ -3627,6 +3921,115 @@ class PopupForm : Form
         if (AccountCopied != null) AccountCopied(name);
     }
 
+    void ShowRowContextMenu(Account a, Point screenPos)
+    {
+        contextMenuAccount = a;
+        contextMenuOpen = true;
+        rowMenu.Show(screenPos);
+    }
+
+    void DeleteAccount(Account a)
+    {
+        int idx = accounts.IndexOf(a);
+        if (idx < 0) return;
+        accounts.RemoveAt(idx);
+        try { Store.Save(accounts); }
+        catch (IOException)
+        {
+            accounts.Insert(idx, a);
+            SetStatus("Could not save", true, false);
+            return;
+        }
+
+        ResetTypeAhead();
+        list.ClearCopiedIfSame(a);
+        list.RemoveRevealState(a);
+        pendingUndoAccount = a;
+        pendingUndoIndex = idx;
+        pendingUndoUntil = CodeList.NowSeconds() + UndoDurationSec;
+        showingUndoStatus = true;
+
+        if (accounts.Count == 0) list.SelectRow(-1);
+        else list.SelectRow(Math.Min(idx, accounts.Count - 1));
+        LayoutPopup();
+        Location = PopupLocation();
+        UpdateUndoUi();
+        list.Invalidate();
+        if (accounts.Count > 0) list.Focus();
+        else tbKey.Focus();
+    }
+
+    void UndoDelete()
+    {
+        Account a = pendingUndoAccount;
+        if (a == null) return;
+        int insertAt = pendingUndoIndex;
+        if (Store.Has(accounts, a.Name))
+        {
+            ClearUndoState(false);
+            SetStatus("'" + a.Name + "' already exists", true, false);
+            return;
+        }
+        if (insertAt < 0) insertAt = 0;
+        if (insertAt > accounts.Count) insertAt = accounts.Count;
+        accounts.Insert(insertAt, a);
+        try { Store.Save(accounts); }
+        catch (IOException)
+        {
+            accounts.RemoveAt(insertAt);
+            SetStatus("Could not save", true, false);
+            return;
+        }
+
+        ResetTypeAhead();
+        ClearUndoState(false);
+        LayoutPopup();
+        Location = PopupLocation();
+        UpdateCodes();
+        if (accounts.Count == 1) footer.ResetAnimation();
+        list.SelectRow(insertAt);
+        list.Focus();
+        SetStatus("Restored " + a.Name, false, true);
+    }
+
+    void ClearUndoState(bool resetStatus)
+    {
+        pendingUndoAccount = null;
+        pendingUndoIndex = -1;
+        pendingUndoUntil = 0.0;
+        btnUndo.Visible = false;
+        int topOff = accounts.Count > 0 ? 30 : 0;
+        status.SetBounds(10, 10 + topOff, CodeList.RowW - 48, 20);
+        if (resetStatus || showingUndoStatus)
+        {
+            showingUndoStatus = false;
+            if (resetStatus) SetStatus("Add account", false, false);
+        }
+    }
+
+    void UpdateUndoUi()
+    {
+        if (pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil)
+        {
+            int topOff = accounts.Count > 0 ? 30 : 0;
+            btnUndo.Visible = true;
+            status.SetBounds(10, 10 + topOff, CodeList.RowW - 96, 20);
+            btnUndo.SetBounds(CodeList.RowW - 36 - 4 - 44, 8 + topOff, 44, 22);
+            showingUndoStatus = true;
+            SetStatus("Deleted " + pendingUndoAccount.Name, false, false);
+        }
+        else
+        {
+            ClearUndoState(showingUndoStatus);
+        }
+    }
+
+    void CheckUndoExpired()
+    {
+        if (pendingUndoAccount != null && CodeList.NowSeconds() >= pendingUndoUntil)
+            ClearUndoState(showingUndoStatus);
+    }
+
     void AddAccount()
     {
         string name = tbName.Text.Trim();
@@ -3640,6 +4043,7 @@ class PopupForm : Form
         try { Store.Save(accounts); }
         catch (IOException) { accounts.Remove(a); SetStatus("Could not save", true, false); return; }
 
+        ClearUndoState(false);
         tbName.Clear();
         tbKey.Clear();
         LayoutPopup();
@@ -3709,7 +4113,7 @@ class PopupForm : Form
                 {
                     BeginInvoke(new MethodInvoker(delegate
                     {
-                        if (Visible && !Bounds.Contains(Cursor.Position))
+                        if (!contextMenuOpen && Visible && !Bounds.Contains(Cursor.Position))
                             HidePopup(false);
                     }));
                 }
@@ -3727,9 +4131,12 @@ class PopupForm : Form
             if (fg != IntPtr.Zero && fg != Handle) prevForeground = fg;
         }
         ResetTypeAhead();
+        CheckUndoExpired();
+        showingUndoStatus = false;
         SetStatus("Add account", false, false);
         LayoutPopup();
         Location = PopupLocation();
+        UpdateUndoUi();
         UpdateCodes();
         list.CheckCopyExpired();
         list.Invalidate();
@@ -3789,6 +4196,9 @@ class PopupForm : Form
     public void HidePopup(bool restoreFocus)
     {
         ResetTypeAhead();
+        list.ResetHover();
+        if (contextMenuOpen) { rowMenu.Close(); contextMenuOpen = false; }
+        contextMenuAccount = null;
         StopMouseHook();
         timer.Stop();
         Hide();
@@ -3804,6 +4214,8 @@ class PopupForm : Form
         if (disposing)
         {
             timer.Dispose();
+            rowMenu.Dispose();
+            tip.Dispose();
             StopMouseHook();
         }
         base.Dispose(disposing);
