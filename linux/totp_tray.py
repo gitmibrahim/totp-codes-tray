@@ -551,10 +551,16 @@ class CodeListArea(Gtk.DrawingArea):
         inv = 1.0 - t
         return 1.0 - inv * inv * inv
 
+    def _trash_base_x(self) -> float:
+        w = self.get_allocated_width()
+        if w <= 0:
+            w = self.ROW_W
+        return w - self.ICON_RIGHT_MARGIN - self.DELETE_ICON_SIZE
+
     def _trash_hit_contains(self, x: float, y: float, row_y: float) -> bool:
-        hx0 = self.ROW_W - self.ICON_RIGHT_MARGIN - self.DELETE_ICON_SIZE - 6
-        hy0 = row_y + (self.ROW_H - 32) / 2.0
-        return hx0 <= x <= hx0 + self.DELETE_ICON_SIZE + 12 and hy0 <= y <= hy0 + 32
+        hx0 = self._trash_base_x() - 6.0
+        hy0 = row_y + (self.ROW_H - 32.0) / 2.0
+        return hx0 <= x <= hx0 + self.DELETE_ICON_SIZE + 12.0 and hy0 <= y <= hy0 + 32.0
 
     def _update_hover_at(self, x: float, y: float) -> None:
         self._last_pointer = (x, y)
@@ -665,6 +671,8 @@ class CodeListArea(Gtk.DrawingArea):
         return True
 
     def _on_button_press(self, _widget, event: Gdk.EventButton) -> bool:
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return True
         idx = int(event.y + self.scroll_offset) // self.ROW_H
         if not (0 <= idx < len(self.accounts)):
             return False
@@ -816,7 +824,7 @@ class CodeListArea(Gtk.DrawingArea):
             self._copied_account = None
             self._copied_until = 0.0
         dark_bg = (0.299 * pal.bg[0] + 0.587 * pal.bg[1] + 0.114 * pal.bg[2]) < 0.5
-        trash_base_x = w - self.ICON_RIGHT_MARGIN - self.DELETE_ICON_SIZE
+        trash_base_x = self._trash_base_x()
 
         for i, acc in enumerate(self.accounts):
             y = i * self.ROW_H - self.scroll_offset
