@@ -48,10 +48,14 @@ def is_gnome() -> bool:
     desk = " ".join(
         (
             os.environ.get("XDG_CURRENT_DESKTOP", ""),
+            os.environ.get("XDG_SESSION_DESKTOP", ""),
             os.environ.get("DESKTOP_SESSION", ""),
+            os.environ.get("GDMSESSION", ""),
         )
     ).lower()
-    return any(tok in desk for tok in ("gnome", "ubuntu", "unity", "budgie", "pop", "zorin"))
+    if any(tok in desk for tok in ("gnome", "ubuntu", "unity", "budgie", "pop", "zorin")):
+        return True
+    return bool(os.environ.get("GNOME_DESKTOP_SESSION_ID"))
 
 
 def panel_is_light() -> bool:
@@ -390,16 +394,18 @@ class GnomeShortcutHelper:
             return False
         cmd = f"{Paths.app_exec_command()} --toggle"
 
+        # Populate the slot keys BEFORE registering SLOT_PATH in custom-keybindings
+        # so gsd-media-keys reads complete values immediately when notified.
+        for key, value in (("name", APP_NAME), ("command", cmd), ("binding", accel)):
+            p = cls._run_gsettings(["set", cls.CUSTOM_SCHEMA, key, value])
+            if p is None or p.returncode != 0:
+                return False
+
         if cls.SLOT_PATH not in paths:
             paths.append(cls.SLOT_PATH)
             p = cls._run_gsettings(
                 ["set", cls.MEDIA_KEYS_SCHEMA, "custom-keybindings", cls._format_list(paths)]
             )
-            if p is None or p.returncode != 0:
-                return False
-
-        for key, value in (("name", APP_NAME), ("command", cmd), ("binding", accel)):
-            p = cls._run_gsettings(["set", cls.CUSTOM_SCHEMA, key, value])
             if p is None or p.returncode != 0:
                 return False
         return True
@@ -442,6 +448,7 @@ class PortalGlobalShortcuts:
         self._counter = 0
         self._active = False
         self._spec: Optional[ShortcutSpec] = None
+        self._on_result: Optional[Callable[[bool], None]] = None
 
     @property
     def active(self) -> bool:
@@ -485,8 +492,11 @@ class PortalGlobalShortcuts:
         except Exception:
             return False
 
-    def apply(self, spec: ShortcutSpec) -> bool:
+    def apply(
+        self, spec: ShortcutSpec, on_result: Optional[Callable[[bool], None]] = None
+    ) -> bool:
         self.dispose()
+        self._on_result = on_result
         if not spec or not spec.is_valid:
             return False
         if not self.is_available():
@@ -536,6 +546,16 @@ class PortalGlobalShortcuts:
             self.dispose()
             return False
 
+    def _report_result(self, ok: bool) -> None:
+        self._active = ok
+        cb = self._on_result
+        self._on_result = None
+        if cb is not None:
+            try:
+                cb(ok)
+            except Exception:
+                pass
+
     def _on_create_session_response(
         self, _conn, _sender, _obj_path, _iface, _signal, params
     ) -> None:
@@ -544,9 +564,11 @@ class PortalGlobalShortcuts:
 
             code, results = params.unpack()
             if code != 0 or not self._spec:
+                self._report_result(False)
                 return
             self._session_handle = results.get("session_handle")
             if not self._session_handle:
+                self._report_result(False)
                 return
 
             bus = self._bus
@@ -607,16 +629,16 @@ class PortalGlobalShortcuts:
                 None,
             )
         except Exception:
-            pass
+            self._report_result(False)
 
     def _on_bind_response(
         self, _conn, _sender, _obj_path, _iface, _signal, params
     ) -> None:
         try:
             code, _results = params.unpack()
-            self._active = code == 0
+            self._report_result(code == 0)
         except Exception:
-            self._active = False
+            self._report_result(False)
 
     def _on_activated(
         self, _conn, _sender, _obj_path, _iface, _signal, params
@@ -630,6 +652,7 @@ class PortalGlobalShortcuts:
 
     def dispose(self) -> None:
         self._active = False
+        self._on_result = None
         if self._bus is not None:
             for sub_id in self._subs:
                 try:
@@ -721,8 +744,13 @@ class HotKeyManager:
 
         if is_wayland():
             self._clear_x11_grab()
-            if self._portal.apply(self._current):
-                self.mode = "portal"
+            self.mode = "portal_pending"
+
+            def _on_portal_done(ok: bool) -> None:
+                if self.mode == "portal_pending":
+                    self.mode = "portal" if ok else "wayland"
+
+            if self._portal.apply(self._current, on_result=_on_portal_done):
                 return self.mode
             self.mode = "wayland"
             return self.mode

@@ -1208,6 +1208,10 @@ class PopupWindow(Gtk.Window):
         self._height_anim_start = 0.0
         self._height_anim_from = 0
         self._height_anim_to = 0
+        self._last_popup_size: Optional[Tuple[int, int]] = None
+        self._last_popup_pos: Optional[Tuple[int, int]] = None
+        self._last_undo_opacity = 1.0
+        self._last_status_opacity = 1.0
         self._type_ahead = ""
         self._type_ahead_time = 0.0
 
@@ -1382,14 +1386,18 @@ class PopupWindow(Gtk.Window):
         self.countdown.queue_draw()
 
     def _set_status(self, text: str, kind: str = "totp-muted") -> None:
-        self.lbl_status.set_opacity(1.0)
+        if self._last_status_opacity != 1.0:
+            self.lbl_status.set_opacity(1.0)
+            self._last_status_opacity = 1.0
         self.lbl_status.set_text(text)
         set_status_class(self.lbl_status, kind)
 
     def _clear_restored_status(self) -> None:
         self._showing_restored_status = False
         self._restored_until = 0.0
-        self.lbl_status.set_opacity(1.0)
+        if self._last_status_opacity != 1.0:
+            self.lbl_status.set_opacity(1.0)
+            self._last_status_opacity = 1.0
 
     def _tick_restored_status(self) -> None:
         if not self._showing_restored_status:
@@ -1401,9 +1409,12 @@ class PopupWindow(Gtk.Window):
                 self._set_status("Add account", "totp-muted")
             return
         if remaining >= self.RESTORED_FADE:
-            self.lbl_status.set_opacity(1.0)
+            target = 1.0
         else:
-            self.lbl_status.set_opacity(max(0.0, min(1.0, remaining / self.RESTORED_FADE)))
+            target = max(0.0, min(1.0, remaining / self.RESTORED_FADE))
+        if abs(target - self._last_status_opacity) >= 0.01:
+            self.lbl_status.set_opacity(target)
+            self._last_status_opacity = target
 
     def _monitor_workarea(self) -> Gdk.Rectangle:
         display = Gdk.Display.get_default()
@@ -1439,10 +1450,15 @@ class PopupWindow(Gtk.Window):
         self.code_list.set_size_request(CodeListArea.ROW_W, list_h)
         total_w = CodeListArea.ROW_W + 2
         total_h = self.HEADER_H + list_h + footer_h + 2
-        wa = self._monitor_workarea()
-        self.resize(total_w, total_h)
-        if self.get_visible():
-            self.move(wa.x + wa.width - total_w - 8, wa.y + wa.height - total_h - 8)
+        if self._last_popup_size != (total_w, total_h):
+            self.resize(total_w, total_h)
+            self._last_popup_size = (total_w, total_h)
+        if self.get_visible() and not is_wayland():
+            wa = self._monitor_workarea()
+            pos = (wa.x + wa.width - total_w - 8, wa.y + wa.height - total_h - 8)
+            if self._last_popup_pos != pos:
+                self.move(pos[0], pos[1])
+                self._last_popup_pos = pos
         self.code_list.queue_draw()
 
     def _stop_height_anim(self) -> None:
@@ -1453,13 +1469,14 @@ class PopupWindow(Gtk.Window):
     def _start_height_anim(self, from_content_h: int) -> None:
         target = self._natural_content_h()
         self._stop_height_anim()
-        if not self.get_visible() or abs(target - from_content_h) < 1:
+        # Avoid rapid resize/move configure loops on Wayland (can trigger Mutter/GTK3 bugs).
+        if is_wayland() or not self.get_visible() or abs(target - from_content_h) < 1:
             self._apply_content_h(target)
             return
         self._height_anim_from = from_content_h
         self._height_anim_to = target
         self._height_anim_start = time.monotonic()
-        self._height_anim_id = GLib.timeout_add(16, self._tick_height_anim)
+        self._height_anim_id = GLib.timeout_add(33, self._tick_height_anim)
 
     def _tick_height_anim(self) -> bool:
         if not self.get_visible():
@@ -1481,11 +1498,13 @@ class PopupWindow(Gtk.Window):
         self._apply_content_h(self._natural_content_h())
 
     def _position_popup(self) -> None:
+        if is_wayland():
+            return
         wa = self._monitor_workarea()
         w, h = self.get_size()
-        x = wa.x + wa.width - w - 8
-        y = wa.y + wa.height - h - 8
-        self.move(x, y)
+        pos = (wa.x + wa.width - w - 8, wa.y + wa.height - h - 8)
+        self.move(pos[0], pos[1])
+        self._last_popup_pos = pos
 
     def _update_codes(self) -> None:
         counter = int(math.floor(time.time() / 30.0))
@@ -1599,16 +1618,21 @@ class PopupWindow(Gtk.Window):
         self._start_height_anim(prev_content_h)
 
     def _apply_undo_fade(self) -> None:
-        if self._pending_undo is None:
+        if self._pending_undo is None or not self.btn_undo.get_visible():
             return
         remaining = max(0.0, self._pending_undo[2] - time.time())
         progress = max(0.0, min(1.0, 1.0 - remaining / self.UNDO_DURATION))
-        self.btn_undo.set_opacity(1.0 - 0.5 * progress)
+        target = 1.0 - 0.5 * progress
+        if abs(target - self._last_undo_opacity) >= 0.01:
+            self.btn_undo.set_opacity(target)
+            self._last_undo_opacity = target
 
     def _clear_undo_state(self, reset_status: bool) -> None:
         self._pending_undo = None
         Store.clear_undo()
-        self.btn_undo.set_opacity(1.0)
+        if self._last_undo_opacity != 1.0:
+            self.btn_undo.set_opacity(1.0)
+            self._last_undo_opacity = 1.0
         self.btn_undo.hide()
         self.btn_qr_scan.show()
         if reset_status or self._showing_undo_status:
@@ -2774,6 +2798,11 @@ class ShortcutDialog(Gtk.Dialog):
                 "Registered via desktop Global Shortcuts portal.\n"
                 "Click the box and press a new shortcut (e.g. Super+T, Ctrl+Alt+2):"
             )
+        elif mode == "portal_pending":
+            msg = (
+                "Waiting for desktop Global Shortcuts portal confirmation.\n"
+                f"If prompted, approve the shortcut (fallback command: {Paths.app_exec_command()} --toggle):"
+            )
         elif mode == "conflict":
             msg = (
                 "That shortcut is already in use by another app or desktop shortcut.\n"
@@ -2782,7 +2811,7 @@ class ShortcutDialog(Gtk.Dialog):
         elif is_wayland():
             msg = (
                 "On this Wayland desktop, bind this command in Keyboard Shortcuts:\n"
-                f"  {APP_ID} --toggle"
+                f"  {Paths.app_exec_command()} --toggle"
             )
         else:
             msg = "Click the box and press your shortcut (e.g. Super+T, Ctrl+Alt+2):"
@@ -2962,13 +2991,20 @@ class UpdateDialog(Gtk.Dialog):
         self.progress.set_no_show_all(True)
         area.pack_start(self.progress, False, False, 0)
 
-        self.lbl_status = Gtk.Label(
-            label=(
-                "Installed via apt/dpkg — run 'sudo apt update && sudo apt upgrade totp-codes-tray'."
-                if Updater.is_system_install(_HERE)
-                else "Click Download & Install to upgrade and restart automatically."
-            )
+        self._is_system = Updater.is_system_install(_HERE)
+        self._can_deb_install = (
+            self._is_system and bool(info.is_deb) and Updater.can_pkexec_install()
         )
+        self._copy_only_mode = self._is_system and not self._can_deb_install
+
+        if self._can_deb_install:
+            initial_status = "Click Download & Install to verify, install (.deb), and restart."
+        elif self._is_system:
+            initial_status = f"Installed via apt/dpkg — copy command to run: {Updater.apt_upgrade_command()}"
+        else:
+            initial_status = "Click Download & Install to upgrade and restart automatically."
+
+        self.lbl_status = Gtk.Label(label=initial_status)
         self.lbl_status.set_xalign(0.0)
         self.lbl_status.set_ellipsize(Pango.EllipsizeMode.END)
         set_status_class(self.lbl_status, "totp-muted")
@@ -2978,10 +3014,11 @@ class UpdateDialog(Gtk.Dialog):
         actions.set_halign(Gtk.Align.END)
         area.pack_start(actions, False, False, 0)
 
-        self.btn_install = Gtk.Button(label="Download & Install")
+        btn_label = "Copy apt Command" if self._copy_only_mode else "Download & Install"
+        self.btn_install = Gtk.Button(label=btn_label)
         self.btn_install.get_style_context().add_class("totp-primary")
-        self.btn_install.set_sensitive(not Updater.is_system_install(_HERE))
-        self.btn_install.connect("clicked", lambda _b: self._start_download())
+        self.btn_install.set_sensitive(True)
+        self.btn_install.connect("clicked", self._on_primary_click)
         actions.pack_start(self.btn_install, False, False, 0)
 
         self.btn_close = Gtk.Button(label="Later")
@@ -2992,6 +3029,15 @@ class UpdateDialog(Gtk.Dialog):
         self.connect("destroy", lambda _w: setattr(self, "_cancel", True))
         self.show_all()
         self.btn_install.grab_focus()
+
+    def _on_primary_click(self, _b) -> None:
+        if self._copy_only_mode:
+            cmd = Updater.apt_upgrade_command()
+            copy_text_to_clipboard(cmd, clear_after_seconds=0)
+            self.lbl_status.set_text("Copied apt upgrade command to clipboard.")
+            set_status_class(self.lbl_status, "totp-ok")
+            return
+        self._start_download()
 
     def _on_close_click(self, _b) -> None:
         if self._downloading:
@@ -3012,7 +3058,8 @@ class UpdateDialog(Gtk.Dialog):
         set_status_class(self.lbl_status, "totp-muted")
 
         tmp_dir = tempfile.mkdtemp(prefix="totp-update-")
-        tmp_path = os.path.join(tmp_dir, "update.tar.gz")
+        dl_name = os.path.basename(self.info.file_name) if self.info.is_deb else "update.tar.gz"
+        tmp_path = os.path.join(tmp_dir, dl_name)
 
         def on_prog(got: int, total: int) -> None:
             def ui() -> bool:
@@ -3031,10 +3078,21 @@ class UpdateDialog(Gtk.Dialog):
 
         def worker() -> None:
             err: Optional[Exception] = None
+            deb_rc: Optional[int] = None
+            deb_msg = ""
             try:
                 Updater.download_file(
                     self.info, tmp_path, on_progress=on_prog, is_cancelled=lambda: self._cancel
                 )
+                if self._can_deb_install and not self._cancel:
+                    def show_auth() -> bool:
+                        self.progress.set_fraction(1.0)
+                        self.lbl_status.set_text("Waiting for administrator authentication...")
+                        set_status_class(self.lbl_status, "totp-muted")
+                        return False
+
+                    GLib.idle_add(show_auth)
+                    deb_rc, deb_msg = Updater.install_deb_with_pkexec(tmp_path)
             except Exception as exc:
                 err = exc
 
@@ -3055,6 +3113,29 @@ class UpdateDialog(Gtk.Dialog):
                     self.btn_close.set_label("Later")
                     self.lbl_status.set_text(f"Update failed: {err}")
                     set_status_class(self.lbl_status, "totp-err")
+                    return False
+                if self._can_deb_install:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    if deb_rc == 0:
+                        self.progress.set_fraction(1.0)
+                        self.lbl_status.set_text("Update installed. Restarting...")
+                        set_status_class(self.lbl_status, "totp-ok")
+                        self.response(Gtk.ResponseType.OK)
+                        Updater.restart_app(self.on_before_restart)
+                        return False
+                    self.progress.hide()
+                    self.btn_close.set_label("Later")
+                    if deb_rc == 126:
+                        self.btn_install.set_sensitive(True)
+                        self.lbl_status.set_text("Update cancelled (authentication dismissed).")
+                        set_status_class(self.lbl_status, "totp-muted")
+                    else:
+                        self._copy_only_mode = True
+                        self.btn_install.set_label("Copy apt Command")
+                        self.btn_install.set_sensitive(True)
+                        detail = deb_msg.splitlines()[-1] if deb_msg else f"exit code {deb_rc}"
+                        self.lbl_status.set_text(f"Install failed: {detail}")
+                        set_status_class(self.lbl_status, "totp-err")
                     return False
                 self.progress.set_fraction(1.0)
                 self.lbl_status.set_text("Installing update and restarting...")

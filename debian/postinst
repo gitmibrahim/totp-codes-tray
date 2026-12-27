@@ -8,7 +8,7 @@ if [ "$1" = "configure" ]; then
   # Restart any running user instances of totp-codes-tray so upgrades take effect immediately.
   if command -v python3 >/dev/null 2>&1; then
     python3 - <<'PY' || true
-import os, pwd, signal, subprocess, time
+import os, pwd, signal, subprocess, sys, time
 
 TARGET_SCRIPT = "/usr/share/totp-codes-tray/totp_tray.py"
 TARGET_BIN = "/usr/bin/totp-codes-tray"
@@ -18,7 +18,10 @@ KEEP_VARS = {
     "WAYLAND_DISPLAY",
     "XDG_SESSION_TYPE",
     "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
     "DESKTOP_SESSION",
+    "GDMSESSION",
+    "GNOME_DESKTOP_SESSION_ID",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
     "XAUTHORITY",
@@ -122,22 +125,28 @@ for uid, (pids, env) in targets.items():
         env.setdefault("LOGNAME", pw.pw_name)
         env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
 
-        def drop_privs(pw_entry=pw):
-            os.initgroups(pw_entry.pw_name, pw_entry.pw_gid)
-            os.setgid(pw_entry.pw_gid)
-            os.setuid(pw_entry.pw_uid)
+        popen_kwargs = {
+            "env": env,
+            "cwd": pw.pw_dir,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "start_new_session": True,
+            "close_fds": True,
+        }
+        if os.geteuid() == 0:
+            if sys.version_info >= (3, 9):
+                popen_kwargs["user"] = pw.pw_uid
+                popen_kwargs["group"] = pw.pw_gid
+                popen_kwargs["extra_groups"] = os.getgrouplist(pw.pw_name, pw.pw_gid)
+            else:
+                def drop_privs(pw_entry=pw):
+                    os.initgroups(pw_entry.pw_name, pw_entry.pw_gid)
+                    os.setgid(pw_entry.pw_gid)
+                    os.setuid(pw_entry.pw_uid)
+                popen_kwargs["preexec_fn"] = drop_privs
 
-        subprocess.Popen(
-            [EXEC_BIN],
-            env=env,
-            cwd=pw.pw_dir,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-            preexec_fn=drop_privs if os.geteuid() == 0 else None,
-        )
+        subprocess.Popen([EXEC_BIN], **popen_kwargs)
     except Exception:
         pass
 PY

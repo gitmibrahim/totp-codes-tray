@@ -100,18 +100,27 @@ class Paths:
         return os.path.join(os.path.expanduser("~"), ".totp")
 
     @staticmethod
+    def _quote_cmd_part(part: str) -> str:
+        if part and re.match(r"^[A-Za-z0-9_./:+=-]+$", part):
+            return part
+        return f'"{part}"'
+
+    @staticmethod
     def app_exec_command() -> str:
-        """Command line used in autostart .desktop entry."""
-        bin_link = os.path.join(os.path.expanduser("~"), ".local", "bin", APP_ID)
-        if os.path.isfile(bin_link) and os.access(bin_link, os.X_OK):
-            return f'"{bin_link}"'
+        """Command line used in autostart .desktop entries and custom shortcuts."""
+        here = os.path.abspath(os.path.dirname(__file__))
         sys_bin = shutil.which(APP_ID)
+        bin_link = os.path.join(os.path.expanduser("~"), ".local", "bin", APP_ID)
+        if here.startswith("/usr/") and sys_bin:
+            return Paths._quote_cmd_part(sys_bin)
+        if os.path.isfile(bin_link) and os.access(bin_link, os.X_OK):
+            return Paths._quote_cmd_part(bin_link)
         if sys_bin:
-            return f'"{sys_bin}"'
+            return Paths._quote_cmd_part(sys_bin)
         script = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "totp_tray.py")
         )
-        return f'"{sys.executable}" "{script}"'
+        return f"{Paths._quote_cmd_part(sys.executable)} {Paths._quote_cmd_part(script)}"
 
 
 class Settings:
@@ -1307,6 +1316,7 @@ class UpdateInfo:
     release_notes: str = ""
     source_label: str = "GitHub"
     is_tarball: bool = False
+    is_deb: bool = False
     checksums_url: str = ""
 
 
@@ -1408,7 +1418,7 @@ class Updater:
         return None
 
     @classmethod
-    def parse_release_json(cls, raw_json: str) -> Optional[UpdateInfo]:
+    def parse_release_json(cls, raw_json: str, prefer_deb: bool = False) -> Optional[UpdateInfo]:
         if not raw_json:
             return None
         try:
@@ -1427,6 +1437,7 @@ class Updater:
 
         checksums_url = ""
         linux_asset = None
+        deb_asset = None
         for asset in data.get("assets") or []:
             name = str(asset.get("name") or "")
             url = str(asset.get("browser_download_url") or "")
@@ -1437,8 +1448,27 @@ class Updater:
             if low == "sha256sums.txt":
                 checksums_url = url
                 continue
+            if deb_asset is None and low.endswith(".deb") and APP_ID in low:
+                safe_name = os.path.basename(name)
+                if re.match(r"^[A-Za-z0-9._-]+\.deb$", safe_name):
+                    deb_asset = (safe_name, url, size)
             if linux_asset is None and "linux" in low and (low.endswith(".tar.gz") or low.endswith(".tgz")):
                 linux_asset = (os.path.basename(name), url, size)
+
+        if prefer_deb and deb_asset is not None and checksums_url:
+            name, url, size = deb_asset
+            return UpdateInfo(
+                remote_version=ver,
+                tag=tag or cls.format_version(ver),
+                download_url=url,
+                file_name=name,
+                size_bytes=size,
+                release_notes=notes,
+                source_label="GitHub Release (.deb)",
+                is_tarball=False,
+                is_deb=True,
+                checksums_url=checksums_url,
+            )
 
         if linux_asset is not None:
             name, url, size = linux_asset
@@ -1472,9 +1502,10 @@ class Updater:
     @classmethod
     def check_for_update(cls) -> Optional[UpdateInfo]:
         current = cls.current_version()
+        prefer_deb = cls.is_apt_install(os.path.dirname(os.path.abspath(__file__)))
         status, body = cls._fetch_text(cls.LATEST_RELEASE_API)
         if status == 200 and body:
-            rel = cls.parse_release_json(body)
+            rel = cls.parse_release_json(body, prefer_deb=prefer_deb)
             if rel and rel.remote_version > current:
                 return rel
             return None
@@ -1563,6 +1594,49 @@ class Updater:
     def is_system_install(install_dir: str) -> bool:
         norm = os.path.abspath(install_dir)
         return norm.startswith("/usr/") or not os.access(norm, os.W_OK)
+
+    @staticmethod
+    def is_apt_install(install_dir: str) -> bool:
+        if not Updater.is_system_install(install_dir):
+            return False
+        if not shutil.which("apt-get") or not shutil.which("dpkg-query"):
+            return False
+        try:
+            proc = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Status}", APP_ID],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            return proc.returncode == 0 and "install ok installed" in proc.stdout
+        except Exception:
+            return False
+
+    @staticmethod
+    def apt_upgrade_command() -> str:
+        return f"sudo apt update && sudo apt install --only-upgrade {APP_ID}"
+
+    @staticmethod
+    def can_pkexec_install() -> bool:
+        return bool(shutil.which("pkexec") and shutil.which("apt-get"))
+
+    @staticmethod
+    def install_deb_with_pkexec(deb_path: str) -> Tuple[int, str]:
+        abs_deb = os.path.abspath(deb_path)
+        if not abs_deb.endswith(".deb") or not os.path.isfile(abs_deb):
+            return 1, "Downloaded .deb package not found."
+        pkexec = shutil.which("pkexec")
+        apt_get = shutil.which("apt-get")
+        if not pkexec or not apt_get:
+            return 1, "pkexec or apt-get is not available."
+        proc = subprocess.run(
+            [pkexec, apt_get, "install", "-y", abs_deb],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        msg = (proc.stderr or proc.stdout or "").strip()
+        return proc.returncode, msg
 
     @staticmethod
     def apply_tarball_update(tar_path: str, install_dir: str) -> None:
