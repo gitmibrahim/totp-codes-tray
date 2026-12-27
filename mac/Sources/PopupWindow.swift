@@ -205,73 +205,6 @@ final class QrScanIconButton: NSButton {
     }
 }
 
-final class UndoLinkButton: NSButton {
-    private var hovering = false
-    private var tracking: NSTrackingArea?
-
-    override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { isEnabled && !isHidden }
-
-    init(title: String, target: AnyObject?, action: Selector?) {
-        super.init(frame: .zero)
-        self.title = title
-        self.toolTip = "Restore deleted account"
-        self.target = target
-        self.action = action
-        self.isBordered = false
-        self.setButtonType(.momentaryChange)
-    }
-
-    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
-    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
-
-    override func keyDown(with event: NSEvent) {
-        if isEnabled && (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49) {
-            sendAction(action, to: target)
-            return
-        }
-        super.keyDown(with: event)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let t = tracking { removeTrackingArea(t) }
-        let t = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
-        addTrackingArea(t)
-        tracking = t
-    }
-
-    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let pal = Palette.current
-        if hovering {
-            let bgPath = NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3)
-            pal.sel.setFill()
-            bgPath.fill()
-        }
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: pal.blue,
-        ]
-        let s = title as NSString
-        let sz = s.size(withAttributes: attrs)
-        s.draw(at: NSPoint(x: (bounds.width - sz.width) / 2.0, y: (bounds.height - sz.height) / 2.0), withAttributes: attrs)
-
-        if window?.firstResponder === self {
-            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 3, yRadius: 3)
-            ring.lineWidth = 1.5
-            let pattern: [CGFloat] = [2, 2]
-            ring.setLineDash(pattern, count: 2, phase: 0)
-            pal.blue.setStroke()
-            ring.stroke()
-        }
-    }
-}
-
 // MARK: - Owner-Drawn Code List
 
 final class CodeListView: NSView {
@@ -872,6 +805,10 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private static let footerBaseH: CGFloat = 80
     private static let typeAheadTimeout: TimeInterval = 1.0
     private static let undoDuration: TimeInterval = 6.0
+    private static let undoAnimSec: TimeInterval = 0.18
+    private static let undoBtnW: CGFloat = 56
+    private static let undoBtnH: CGFloat = 24
+    private static let undoGap: CGFloat = 6
 
     let panel: TotpPanel
     private weak var lastAnchorButton: NSStatusBarButton?
@@ -879,6 +816,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private var typeAheadTime: TimeInterval = 0
     private var pendingUndo: (account: Account, index: Int, expiresAt: TimeInterval)?
     private var showingUndoStatus = false
+    private var undoAnimRaw: CGFloat = 0
+    private var lastUndoAnimTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private let rootView = FlippedView()
     private let headerView = FlippedView()
     private let headerDivider = FlippedView()
@@ -889,7 +828,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
     private let btnImport: HeaderActionButton
     private let btnExport: HeaderActionButton
     private let btnUpdate: SolidButton
-    private let btnUndo: UndoLinkButton
+    private let btnUndo: SolidButton
     private let btnQrScan: QrScanIconButton
     private let lblStatus: NSTextField
     private let tbName = NSTextField()
@@ -948,7 +887,9 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         btnImport = HeaderActionButton(kind: .importGlyph, title: "Import", tooltip: "Import accounts (URL or QR code)...", target: nil, action: nil)
         btnExport = HeaderActionButton(kind: .exportGlyph, title: "Export", tooltip: "Export accounts...", target: nil, action: nil)
         btnUpdate = SolidButton(title: "Update", target: nil, action: nil)
-        btnUndo = UndoLinkButton(title: "Undo", target: nil, action: nil)
+        btnUndo = SolidButton(title: "Undo", target: nil, action: nil)
+        btnUndo.buttonFont = .systemFont(ofSize: 12, weight: .semibold)
+        btnUndo.toolTip = "Restore deleted account"
         btnQrScan = QrScanIconButton(tooltip: "Scan QR code with camera", target: nil, action: nil)
         lblStatus = makeLabel("Add account", font: .systemFont(ofSize: 12), color: Palette.current.muted)
         lblStatus.lineBreakMode = .byTruncatingTail
@@ -1000,8 +941,8 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         footerView.addSubview(footerDivider)
         footerView.addSubview(countdownView)
         footerView.addSubview(lblStatus)
-        footerView.addSubview(btnUndo)
         footerView.addSubview(btnQrScan)
+        footerView.addSubview(btnUndo)
         footerView.addSubview(tbName)
         footerView.addSubview(tbKey)
         footerView.addSubview(btnAdd)
@@ -1027,6 +968,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         footerView.bgColor = pal.rowAlt
         footerDivider.bgColor = pal.border
         btnUpdate.fillColor = pal.blue
+        btnUndo.fillColor = pal.blue
         btnAdd.fillColor = pal.blue
         lblStatus.textColor = pal.muted
         tbName.textColor = pal.text
@@ -1094,16 +1036,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
             footerDivider.frame = NSRect(x: 0, y: 0, width: w, height: 1)
         }
 
-        let showUndo: Bool
-        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
-            showUndo = true
-        } else {
-            showUndo = false
-        }
-        btnUndo.isHidden = !showUndo
-        lblStatus.frame = NSRect(x: 10, y: y + 10, width: showUndo ? (w - 96) : (w - 50), height: 18)
-        btnUndo.frame = NSRect(x: w - 36 - 4 - 44, y: y + 8, width: 44, height: 22)
-        btnQrScan.frame = NSRect(x: w - 36, y: y + 6, width: 26, height: 26)
+        layoutStatusRow()
 
         let addY = y + 38
         tbName.frame = NSRect(x: 10, y: addY, width: 84, height: 26)
@@ -1174,6 +1107,14 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         }
         resetTypeAhead()
         checkUndoExpired()
+        let undoActive: Bool
+        if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
+            undoActive = true
+        } else {
+            undoActive = false
+        }
+        undoAnimRaw = undoActive ? 1.0 : 0.0
+        lastUndoAnimTime = ProcessInfo.processInfo.systemUptime
         showingUndoStatus = false
         lblStatus.stringValue = "Add account"
         lblStatus.textColor = Palette.current.muted
@@ -1261,6 +1202,7 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         listView.checkCopyExpired()
         listView.tickAnimation()
         checkUndoExpired()
+        tickUndoAnimation()
         if !accountsProvider().isEmpty {
             countdownView.tick()
         }
@@ -1371,29 +1313,62 @@ final class PopupController: NSObject, NSTextFieldDelegate {
         setStatus("Restored \(pending.account.name)", color: pal.green)
     }
 
-    private func clearUndoState(resetStatus: Bool) {
-        pendingUndo = nil
-        btnUndo.isHidden = true
+    private static func easeOutCubic(_ t: CGFloat) -> CGFloat {
+        let inv = 1.0 - t
+        return 1.0 - inv * inv * inv
+    }
+
+    private func layoutStatusRow() {
         let w = CodeListView.rowW
         let y: CGFloat = accountsProvider().isEmpty ? 0 : CountdownStripView.stripH
-        lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 50, height: 18)
+        let r = Self.easeOutCubic(undoAnimRaw)
+        let shift = (Self.undoBtnW + Self.undoGap) * r
+        lblStatus.frame = NSRect(x: 10, y: y + 10, width: max(40, w - 50 - shift), height: 18)
+        btnQrScan.frame = NSRect(x: w - 36 - shift, y: y + 6, width: 26, height: 26)
+        let undoX = w - 10 - Self.undoBtnW + (1.0 - r) * (Self.undoBtnW + 10)
+        btnUndo.frame = NSRect(x: undoX, y: y + 7, width: Self.undoBtnW, height: Self.undoBtnH)
+        btnUndo.alphaValue = r
+        btnUndo.isHidden = (undoAnimRaw <= 0.01)
+    }
+
+    private func tickUndoAnimation() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var dt = now - lastUndoAnimTime
+        lastUndoAnimTime = now
+        if dt <= 0 || dt > 0.25 { dt = 0.045 }
+        let target: CGFloat
+        if let pending = pendingUndo, now < pending.expiresAt {
+            target = 1.0
+        } else {
+            target = 0.0
+        }
+        guard abs(undoAnimRaw - target) >= 0.001 else { return }
+        let step = CGFloat(dt / Self.undoAnimSec)
+        if target > undoAnimRaw {
+            undoAnimRaw = min(1.0, undoAnimRaw + step)
+        } else {
+            undoAnimRaw = max(0.0, undoAnimRaw - step)
+        }
+        layoutStatusRow()
+    }
+
+    private func clearUndoState(resetStatus: Bool) {
+        pendingUndo = nil
         if resetStatus || showingUndoStatus {
             showingUndoStatus = false
             if resetStatus {
                 setStatus("Add account", color: Palette.current.muted)
             }
         }
+        layoutStatusRow()
     }
 
     private func updateUndoUI() {
         if let pending = pendingUndo, ProcessInfo.processInfo.systemUptime < pending.expiresAt {
-            let w = CodeListView.rowW
-            let y: CGFloat = accountsProvider().isEmpty ? 0 : CountdownStripView.stripH
-            btnUndo.isHidden = false
-            lblStatus.frame = NSRect(x: 10, y: y + 10, width: w - 96, height: 18)
-            btnUndo.frame = NSRect(x: w - 36 - 4 - 44, y: y + 8, width: 44, height: 22)
+            lastUndoAnimTime = ProcessInfo.processInfo.systemUptime
             showingUndoStatus = true
             setStatus("Deleted \(pending.account.name)", color: Palette.current.muted)
+            layoutStatusRow()
         } else {
             clearUndoState(resetStatus: showingUndoStatus)
         }

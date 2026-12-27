@@ -3482,6 +3482,10 @@ class PopupForm : Form
     IntPtr mouseHook = IntPtr.Zero;
     const double TypeAheadTimeoutMs = 1000.0;
     const double UndoDurationSec = 6.0;
+    const double UndoAnimSec = 0.18;
+    const int UndoBtnW = 56;
+    const int UndoBtnH = 24;
+    const int UndoGap = 6;
     Palette pal = Palette.Light;
     IntPtr prevForeground = IntPtr.Zero;
     bool hasUpdate;
@@ -3491,6 +3495,8 @@ class PopupForm : Form
     Account pendingUndoAccount;
     int pendingUndoIndex = -1;
     double pendingUndoUntil;
+    float undoAnimRaw;
+    double lastUndoAnimTime = CodeList.NowSeconds();
     string typeAhead = "";
     DateTime typeAheadTime = DateTime.MinValue;
 
@@ -3599,27 +3605,12 @@ class PopupForm : Form
         status.SetBounds(10, 10, CodeList.RowW - 48, 20);
         footer.Controls.Add(status);
 
-        btnUndo.Text = "Undo";
-        btnUndo.Font = Fonts.Small;
-        btnUndo.FlatStyle = FlatStyle.Flat;
-        btnUndo.FlatAppearance.BorderSize = 0;
-        btnUndo.Cursor = Cursors.Hand;
-        btnUndo.TabStop = true;
-        btnUndo.TabIndex = 0;
-        btnUndo.Visible = false;
-        btnUndo.Paint += PaintFocusRing;
-        btnUndo.GotFocus += delegate { btnUndo.Invalidate(); };
-        btnUndo.LostFocus += delegate { btnUndo.Invalidate(); };
-        btnUndo.Click += delegate { UndoDelete(); };
-        footer.Controls.Add(btnUndo);
-        tip.SetToolTip(btnUndo, "Restore deleted account");
-
         btnQrScan.Text = "";
         btnQrScan.FlatStyle = FlatStyle.Flat;
         btnQrScan.FlatAppearance.BorderSize = 0;
         btnQrScan.Cursor = Cursors.Hand;
         btnQrScan.TabStop = true;
-        btnQrScan.TabIndex = 1;
+        btnQrScan.TabIndex = 0;
         btnQrScan.SetBounds(CodeList.RowW - 36, 6, 26, 26);
         btnQrScan.Paint += PaintQrScanIcon;
         btnQrScan.GotFocus += delegate { btnQrScan.Invalidate(); };
@@ -3627,6 +3618,26 @@ class PopupForm : Form
         btnQrScan.Click += delegate { HidePopup(false); if (CameraScanRequested != null) CameraScanRequested(); };
         footer.Controls.Add(btnQrScan);
         tip.SetToolTip(btnQrScan, "Scan QR code with camera");
+
+        btnUndo.Text = "Undo";
+        btnUndo.Font = Fonts.Small;
+        btnUndo.FlatStyle = FlatStyle.Flat;
+        btnUndo.FlatAppearance.BorderSize = 0;
+        btnUndo.ForeColor = Color.White;
+        btnUndo.Padding = Padding.Empty;
+        btnUndo.Margin = Padding.Empty;
+        btnUndo.TextAlign = ContentAlignment.MiddleCenter;
+        btnUndo.UseCompatibleTextRendering = false;
+        btnUndo.Cursor = Cursors.Hand;
+        btnUndo.TabStop = true;
+        btnUndo.TabIndex = 1;
+        btnUndo.Visible = false;
+        btnUndo.Paint += PaintFocusRing;
+        btnUndo.GotFocus += delegate { btnUndo.Invalidate(); };
+        btnUndo.LostFocus += delegate { btnUndo.Invalidate(); };
+        btnUndo.Click += delegate { UndoDelete(); };
+        footer.Controls.Add(btnUndo);
+        tip.SetToolTip(btnUndo, "Restore deleted account");
 
         ConfigureInput(tbName, "Name", 10, 88, 2);
         ConfigureInput(tbKey, "Key", 104, 110, 3);
@@ -3653,6 +3664,7 @@ class PopupForm : Form
             list.CheckCopyExpired();
             list.TickAnimation();
             CheckUndoExpired();
+            TickUndoAnimation();
             footer.TickAnimation();
         };
 
@@ -3714,10 +3726,16 @@ class PopupForm : Form
         btnQrScan.FlatAppearance.MouseDownBackColor = pal.Sel;
         btnQrScan.ForeColor = pal.Blue;
         btnQrScan.Invalidate();
-        btnUndo.BackColor = pal.RowAlt;
-        btnUndo.FlatAppearance.MouseOverBackColor = pal.Sel;
-        btnUndo.FlatAppearance.MouseDownBackColor = pal.Sel;
-        btnUndo.ForeColor = pal.Blue;
+        btnUndo.BackColor = pal.Blue;
+        btnUndo.ForeColor = Color.White;
+        btnUndo.FlatAppearance.MouseOverBackColor = Color.FromArgb(
+            Math.Min(255, pal.Blue.R + 18),
+            Math.Min(255, pal.Blue.G + 18),
+            Math.Min(255, pal.Blue.B + 18));
+        btnUndo.FlatAppearance.MouseDownBackColor = Color.FromArgb(
+            Math.Max(0, pal.Blue.R - 18),
+            Math.Max(0, pal.Blue.G - 18),
+            Math.Max(0, pal.Blue.B - 18));
         btnUndo.Invalidate();
         header.BackColor = pal.RowAlt;
         btnUpdate.BackColor = pal.Blue;
@@ -3740,7 +3758,7 @@ class PopupForm : Form
     {
         Control c = sender as Control;
         if (c == null || !c.Focused) return;
-        Color ring = (c == btnUpdate || c == btnAdd) ? Color.White : pal.Blue;
+        Color ring = (c == btnUpdate || c == btnAdd || c == btnUndo) ? Color.White : pal.Blue;
         using (Pen p = new Pen(ring, 1.5f))
         {
             p.DashStyle = DashStyle.Dot;
@@ -3883,11 +3901,7 @@ class PopupForm : Form
         list.SetBounds(1, 1 + headerOff, totalW, listH);
         footer.ShowCountdown = hasAccounts;
         footer.SetBounds(1, 1 + headerOff + listH, totalW, footerH);
-        bool showUndo = pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil;
-        btnUndo.Visible = showUndo;
-        status.SetBounds(10, 10 + topOff, showUndo ? (totalW - 96) : (totalW - 48), 20);
-        btnUndo.SetBounds(totalW - 36 - 4 - 44, 8 + topOff, 44, 22);
-        btnQrScan.SetBounds(totalW - 36, 6 + topOff, 26, 26);
+        LayoutStatusRow();
         tbName.SetBounds(10, 40 + topOff, 88, 24);
         tbKey.SetBounds(104, 40 + topOff, totalW - 168, 24);
         btnAdd.SetBounds(totalW - 58, 39 + topOff, 48, tbName.Height + 2);
@@ -3992,31 +4006,68 @@ class PopupForm : Form
         SetStatus("Restored " + a.Name, false, true);
     }
 
+    static float EaseOutCubic(float t)
+    {
+        float inv = 1f - t;
+        return 1f - inv * inv * inv;
+    }
+
+    void LayoutStatusRow()
+    {
+        int totalW = CodeList.RowW;
+        int topOff = accounts.Count > 0 ? 30 : 0;
+        float r = EaseOutCubic(undoAnimRaw);
+        int shift = (int)Math.Round((UndoBtnW + UndoGap) * r);
+        status.SetBounds(10, 10 + topOff, Math.Max(40, totalW - 48 - shift), 20);
+        btnQrScan.SetBounds(totalW - 36 - shift, 6 + topOff, 26, 26);
+        int undoX = totalW - 10 - UndoBtnW + (int)Math.Round((1f - r) * (UndoBtnW + 10));
+        btnUndo.SetBounds(undoX, 7 + topOff, UndoBtnW, UndoBtnH);
+        btnUndo.Visible = (undoAnimRaw > 0.01f);
+    }
+
+    void TickUndoAnimation()
+    {
+        double now = CodeList.NowSeconds();
+        double dt = now - lastUndoAnimTime;
+        lastUndoAnimTime = now;
+        if (dt <= 0.0 || dt > 0.25) dt = 0.045;
+        float target = (pendingUndoAccount != null && now < pendingUndoUntil) ? 1f : 0f;
+        if (Math.Abs(undoAnimRaw - target) < 0.001f) return;
+        float step = (float)(dt / UndoAnimSec);
+        if (target > undoAnimRaw)
+        {
+            undoAnimRaw += step;
+            if (undoAnimRaw > 1f) undoAnimRaw = 1f;
+        }
+        else
+        {
+            undoAnimRaw -= step;
+            if (undoAnimRaw < 0f) undoAnimRaw = 0f;
+        }
+        LayoutStatusRow();
+    }
+
     void ClearUndoState(bool resetStatus)
     {
         pendingUndoAccount = null;
         pendingUndoIndex = -1;
         pendingUndoUntil = 0.0;
-        btnUndo.Visible = false;
-        int topOff = accounts.Count > 0 ? 30 : 0;
-        status.SetBounds(10, 10 + topOff, CodeList.RowW - 48, 20);
         if (resetStatus || showingUndoStatus)
         {
             showingUndoStatus = false;
             if (resetStatus) SetStatus("Add account", false, false);
         }
+        LayoutStatusRow();
     }
 
     void UpdateUndoUi()
     {
         if (pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil)
         {
-            int topOff = accounts.Count > 0 ? 30 : 0;
-            btnUndo.Visible = true;
-            status.SetBounds(10, 10 + topOff, CodeList.RowW - 96, 20);
-            btnUndo.SetBounds(CodeList.RowW - 36 - 4 - 44, 8 + topOff, 44, 22);
+            lastUndoAnimTime = CodeList.NowSeconds();
             showingUndoStatus = true;
             SetStatus("Deleted " + pendingUndoAccount.Name, false, false);
+            LayoutStatusRow();
         }
         else
         {
@@ -4132,6 +4183,9 @@ class PopupForm : Form
         }
         ResetTypeAhead();
         CheckUndoExpired();
+        bool undoActive = pendingUndoAccount != null && CodeList.NowSeconds() < pendingUndoUntil;
+        undoAnimRaw = undoActive ? 1f : 0f;
+        lastUndoAnimTime = CodeList.NowSeconds();
         showingUndoStatus = false;
         SetStatus("Add account", false, false);
         LayoutPopup();

@@ -228,7 +228,8 @@ def _build_css(pal: Palette) -> bytes:
         outline-offset: -2px;
     }}
     button.totp-primary:focus,
-    button.totp-update:focus {{
+    button.totp-update:focus,
+    button.totp-undo-btn:focus {{
         outline: 1.5px dotted #ffffff;
         outline-offset: -2px;
     }}
@@ -308,22 +309,19 @@ def _build_css(pal: Palette) -> bytes:
     }}
     button.totp-undo-btn {{
         background-image: none;
-        background-color: transparent;
-        color: {_hex(pal.blue)};
+        background-color: {_hex(pal.blue)};
+        color: #ffffff;
         border: none;
         border-radius: 2px;
-        padding: 0 6px;
+        padding: 2px 10px;
         font-weight: 600;
         font-size: 12px;
-        min-height: 20px;
+        min-width: 56px;
+        min-height: 22px;
         box-shadow: none;
     }}
     button.totp-undo-btn:hover {{
-        background-color: {_hex(pal.sel)};
-    }}
-    button.totp-undo-btn:focus {{
-        outline: 1.5px dotted {_hex(pal.blue)};
-        outline-offset: -2px;
+        opacity: 0.9;
     }}
     label.totp-name {{
         color: {_hex(pal.name)};
@@ -1299,22 +1297,32 @@ class PopupWindow(Gtk.Window):
         set_status_class(self.lbl_status, "totp-muted")
         top_row.pack_start(self.lbl_status, True, True, 0)
 
-        self.btn_undo = Gtk.Button(label="Undo")
-        self.btn_undo.get_style_context().add_class("totp-undo-btn")
-        self.btn_undo.set_tooltip_text("Restore deleted account")
-        self.btn_undo.set_can_focus(True)
-        self.btn_undo.set_valign(Gtk.Align.CENTER)
-        self.btn_undo.set_size_request(44, 22)
-        self.btn_undo.set_no_show_all(True)
-        self.btn_undo.connect("clicked", lambda _b: self._undo_delete())
-        top_row.pack_start(self.btn_undo, False, False, 0)
-
         self.btn_qr_scan = _make_qr_scan_icon_button(
             lambda: self.pal,
             "Scan QR code with camera",
             lambda: (self.hide_popup(False), self.on_camera_scan()),
         )
         top_row.pack_start(self.btn_qr_scan, False, False, 0)
+
+        self.undo_revealer = Gtk.Revealer()
+        self.undo_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
+        self.undo_revealer.set_transition_duration(180)
+        self.undo_revealer.set_reveal_child(False)
+        self.undo_revealer.set_valign(Gtk.Align.CENTER)
+        self.undo_revealer.set_no_show_all(True)
+        self.undo_revealer.connect("notify::child-revealed", self._on_undo_revealed_changed)
+
+        self.btn_undo = Gtk.Button(label="Undo")
+        self.btn_undo.get_style_context().add_class("totp-undo-btn")
+        self.btn_undo.set_tooltip_text("Restore deleted account")
+        self.btn_undo.set_can_focus(False)
+        self.btn_undo.set_valign(Gtk.Align.CENTER)
+        self.btn_undo.set_margin_start(2)
+        self.btn_undo.set_size_request(56, 24)
+        self.btn_undo.show()
+        self.btn_undo.connect("clicked", lambda _b: self._undo_delete())
+        self.undo_revealer.add(self.btn_undo)
+        top_row.pack_start(self.undo_revealer, False, False, 0)
 
         # Inline Add account row
         add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -1508,9 +1516,16 @@ class PopupWindow(Gtk.Window):
         self.code_list.grab_focus()
         self._set_status(f"Restored {acc.name}", "totp-ok")
 
+    def _on_undo_revealed_changed(self, revealer: Gtk.Revealer, _pspec) -> None:
+        if not revealer.get_reveal_child() and not revealer.get_child_revealed():
+            revealer.hide()
+
     def _clear_undo_state(self, reset_status: bool) -> None:
         self._pending_undo = None
-        self.btn_undo.hide()
+        self.btn_undo.set_can_focus(False)
+        self.undo_revealer.set_reveal_child(False)
+        if not self.undo_revealer.get_child_revealed():
+            self.undo_revealer.hide()
         if reset_status or self._showing_undo_status:
             self._showing_undo_status = False
             if reset_status:
@@ -1519,7 +1534,9 @@ class PopupWindow(Gtk.Window):
     def _update_undo_ui(self) -> None:
         if self._pending_undo is not None and time.monotonic() < self._pending_undo[2]:
             acc = self._pending_undo[0]
-            self.btn_undo.show()
+            self.btn_undo.set_can_focus(True)
+            self.undo_revealer.show()
+            self.undo_revealer.set_reveal_child(True)
             self._showing_undo_status = True
             self._set_status(f"Deleted {acc.name}", "totp-muted")
         else:
